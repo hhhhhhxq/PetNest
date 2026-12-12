@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import logging
 import os
 from pathlib import Path
+import platform
 from queue import Empty, Queue
 import re
 import sys
@@ -24,12 +25,15 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMenuBar, QMessageBo
 
 from petnest.core.animation_action_synchronizer import AnimationActionSyncError, AnimationActionSynchronizer
 from petnest import __version__
+from petnest.core import codex_pricing
+from petnest.core.pet_updates import PreparedPet, prepare_updates
 from petnest.core.app_update import (
     AppUpdateCheckResult,
     AppUpdateClient,
     AppUpdateCoordinator,
     AppUpdateError,
     AppUpdateInfo,
+    is_official_build,
 )
 from petnest.core.cursor_style_catalog import CursorStyleCatalog
 from petnest.core.codex_usage import (
@@ -135,7 +139,9 @@ CODEX_DISCOVERY_RETRY_INTERVAL_MS = 30_000
 APP_UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
 APP_UPDATE_MANIFEST_URLS = {
     "win32": "https://github.com/hhhhhhxq/PetNest/releases/latest/download/app-update.json",
-    "darwin": "https://github.com/hhhhhhxq/PetNest/releases/latest/download/app-update-macos.json",
+    "darwin": "https://github.com/hhhhhhxq/PetNest/releases/latest/download/" + (
+        "app-update-macos-arm64.json" if platform.machine() == "arm64" else "app-update-macos.json"
+    ),
 }
 APP_UPDATE_PLATFORMS = frozenset(APP_UPDATE_MANIFEST_URLS)
 _CURSOR_STYLE_ROLES = (
@@ -348,7 +354,14 @@ class PetNest:
         self.app_update_coordinator = AppUpdateCoordinator(
             self.app_update_client,
             self.settings_manager.path.parent / "app-update-state.json",
+            interval=timedelta(minutes=30),
         )
+        self._price_cache = self.settings_manager.path.parent / "codex-pricing.json"
+        codex_pricing.restore(self._price_cache)
+        self._hot_worker: Thread | None = None
+        self._automatic_download = False
+        self._ready_update: tuple[AppUpdateInfo, Path] | None = None
+        self._attempt_file = self.settings_manager.path.parent / "last-automatic-install.txt"
         self._app_update_results: Queue[tuple[str, object]] = Queue()
         self._app_update_worker: Thread | None = None
         self._app_update_dialog: AppUpdateDialog | None = None
@@ -610,11 +623,11 @@ class PetNest:
         self.app_update_result_timer.timeout.connect(self._drain_app_update_results)
         self.app_update_check_timer = QTimer(self.window)
         self.app_update_check_timer.setInterval(APP_UPDATE_CHECK_INTERVAL_MS)
-        self.app_update_check_timer.timeout.connect(self._schedule_app_update_check)
+        self.app_update_check_timer.timeout.connect(self._check_updates)
         self.app_update_startup_timer = QTimer(self.window)
         self.app_update_startup_timer.setSingleShot(True)
         self.app_update_startup_timer.setInterval(APP_UPDATE_STARTUP_DELAY_MS)
-        self.app_update_startup_timer.timeout.connect(lambda: self._schedule_app_update_check(force=False))
+        self.app_update_startup_timer.timeout.connect(self._check_updates)
         self.startup_repair_timer = QTimer(self.window)
         self.startup_repair_timer.setSingleShot(True)
         self.startup_repair_timer.setInterval(0)
@@ -1578,8 +1591,14 @@ class PetNest:
             initial_section=initial_section,
         )
         self._settings_center_dialog = dialog
+        if not getattr(sys, "frozen", False) and hasattr(dialog, "app_update_button"):
+            dialog.app_update_button.setText("检查费率和资源")
+            dialog.app_update_button.setToolTip("检查价目表和桌宠资源，保留本机源码")
+            dialog.app_update_status_label.setText(f"当前价目表 v{codex_pricing.active.version}")
         dialog.resource_section_opened.connect(self._handle_resource_section_opened)
-        if self._pending_app_update is not None:
+        if self._ready_update is not None:
+            dialog.set_app_update_waiting(self._ready_update[0].version)
+        elif self._pending_app_update is not None:
             dialog.set_app_update_available(self._pending_app_update)
         dialog.accepted.connect(lambda: self.apply_settings(dialog.updated_settings()))
         dialog.finished.connect(lambda _result: self._clear_settings_center(dialog))
@@ -1655,7 +1674,7 @@ class PetNest:
 
     def _check_app_update_from_settings(self) -> None:
         """设置中心内联检查更新，不再打开独立更新窗口。"""
-        self._schedule_app_update_check(force=True)
+        self._check_updates(force=True)
 
     def _handle_lan_firewall_status(self, status: LanFirewallStatus) -> None:
         self._lan_firewall_status = status
@@ -2434,11 +2453,120 @@ class PetNest:
         if self._app_update_dialog is dialog:
             self._app_update_dialog = None
 
+    def _check_updates(self, force: bool = False) -> None:
+        if self._shutdown or not (force or self.settings.automatic_updates):
+            return
+        new_check = self._hot_worker is None
+        if new_check:
+            self._hot_worker = Thread(target=self._hot_update_worker, daemon=True, name="petnest-hot-update")
+            self._hot_worker.start()
+        self._schedule_resource_check(force=force)
+        if getattr(sys, "frozen", False):
+            self._schedule_app_update_check(force=force)
+        elif new_check and force and self._settings_center_dialog is not None:
+            self._settings_center_dialog.set_price_status(None, codex_pricing.active.version)
+
+    def _hot_update_worker(self) -> None:
+        try:
+            prices = codex_pricing.fetch(self._price_cache)
+            if prices is not None:
+                self._app_update_results.put(("prices", prices))
+            self._app_update_results.put(("price-status", True))
+        except Exception as error:
+            LOGGER.warning("价目表未更新，沿用当前版本：%s", error)
+            self._app_update_results.put(("price-status", False))
+        try:
+            if not self._shutdown and self.settings.automatic_updates:
+                for pet in prepare_updates(self.pet_store_service):
+                    if self._shutdown:
+                        pet.discard()
+                        break
+                    self._app_update_results.put(("pet", pet))
+        except Exception as error:
+            LOGGER.warning("商店宠物更新失败：%s", error)
+        finally:
+            self._app_update_results.put(("hot-finished", None))
+
+    def _apply_store_update(self, pet: PreparedPet) -> None:
+        if (self._shutdown or not self.settings.automatic_updates
+                or self._pet_action_exchange_dialog is not None
+                or self._settings_center_dialog is not None
+                or self._is_pet_locked_for_exchange(pet.item.identifier)):
+            pet.discard()
+            return
+
+        def reload_pet(identifier: str) -> bool:
+            packages = self.loader.discover(self.pets_root)
+            if not any(item.identifier == identifier for item in packages):
+                return False
+            self.packages = packages
+            if identifier == self.package.identifier and not self.reload_current_pet(synchronize=False):
+                return False
+            if self.tray is not None:
+                self.tray.set_pet_names({item.identifier: item.name for item in packages})
+            return True
+
+        try:
+            pet.apply(self.pet_store_service, reload_pet)
+        except Exception:
+            LOGGER.exception("商店宠物热更新失败：%s", pet.item.identifier)
+
+    def _can_auto_install(self, info: AppUpdateInfo) -> bool:
+        if not (self.settings.automatic_updates and getattr(sys, "frozen", False)
+                and is_official_build(info, sys.platform, platform.machine())):
+            return False
+        try:
+            return self._attempt_file.read_text(encoding="ascii") != info.asset.sha256
+        except FileNotFoundError:
+            return True
+        except (OSError, UnicodeError):
+            return False
+
+    def _install_when_ready(self) -> None:
+        if self._ready_update is None or self._shutdown:
+            return
+        info, installer = self._ready_update
+        if self._automatic_download:
+            if not self.settings.automatic_updates:
+                self._ready_update = None
+                self._automatic_download = False
+                return
+            if (self._hot_worker is not None or self._resource_worker is not None
+                    or self.work_finish_reminder.is_visible or self.quick_notebook_window.isVisible()
+                    or QApplication.activeModalWidget() is not None
+                    or any(isinstance(widget, QDialog) and widget.isVisible()
+                           for widget in QApplication.topLevelWidgets())):
+                return
+        self._ready_update = None
+        try:
+            if not installer.is_file() or installer.stat().st_size != info.asset.size:
+                raise AppUpdateError("更新包已丢失或大小不符")
+            if self._automatic_download:
+                # A failed upgrade or a cancelled UAC prompt must not create a restart loop.
+                self._attempt_file.write_text(info.asset.sha256, encoding="ascii")
+            self._launch_app_installer(installer, info.asset.sha256)
+        except Exception as error:
+            LOGGER.exception("无法启动程序更新安装器")
+            self._pending_app_update = None
+            self._automatic_download = False
+            if self._app_update_dialog is not None:
+                self._app_update_dialog.set_error(str(error))
+            if self._settings_center_dialog is not None:
+                self._settings_center_dialog.set_app_update_error(str(error))
+            return
+        if self._app_update_dialog is not None:
+            self._app_update_dialog.set_finished()
+        if self._settings_center_dialog is not None:
+            self._settings_center_dialog.set_app_update_finished()
+        self.shutdown()
+
     def _schedule_app_update_check(self, force: bool = False) -> None:
-        """后台检查应用安装包；手动入口传 ``force=True`` 绕过 24 小时节流。"""
+        """后台检查应用安装包；手动入口可绕过检查间隔。"""
         if sys.platform not in APP_UPDATE_PLATFORMS or self._shutdown:
             return
-        if self._app_update_worker is not None and self._app_update_worker.is_alive():
+        if self._app_update_worker is not None or self._ready_update is not None:
+            return
+        if not self.app_update_coordinator.should_check(force=force):
             return
         # 新检查开始后，旧结果不能继续让新打开的设置页显示“更新”。
         self._pending_app_update = None
@@ -2461,13 +2589,14 @@ class PetNest:
         except Exception as error:  # noqa: BLE001 - update checks must not stop the app.
             LOGGER.exception("程序更新检查线程异常")
             result = AppUpdateCheckResult(False, False, error=str(error) or error.__class__.__name__)
-        self._app_update_results.put(("check", result))
+        self._app_update_results.put(("check" if force else "auto-check", result))
 
-    def _schedule_app_update_download(self, info: AppUpdateInfo) -> None:
+    def _schedule_app_update_download(self, info: AppUpdateInfo, *, automatic: bool = False) -> None:
         if sys.platform not in APP_UPDATE_PLATFORMS or self._shutdown:
             return
-        if self._app_update_worker is not None and self._app_update_worker.is_alive():
+        if self._app_update_worker is not None or self._ready_update is not None:
             return
+        self._automatic_download = automatic
         destination = self._app_update_download_path(info)
         if self._app_update_dialog is not None:
             self._app_update_dialog.set_downloading(0)
@@ -2501,7 +2630,7 @@ class PetNest:
     def _app_update_download_path(info: AppUpdateInfo) -> Path:
         safe_version = re.sub(r"[^0-9A-Za-z._-]+", "_", info.version)
         filename = (
-            f"PetNest-macOS-x64-{safe_version}.zip"
+            f"PetNest-macOS-{'arm64' if info.platform == 'macos-arm64' else 'x64'}-{safe_version}.zip"
             if info.platform in {"darwin", "macos", "macos-x64", "macos-arm64"}
             else f"PetNest-Setup-{safe_version}.exe"
         )
@@ -2518,7 +2647,7 @@ class PetNest:
         except OSError:
             LOGGER.warning("无法清理旧的程序更新安装包", exc_info=True)
 
-    def _launch_windows_installer(self, installer: Path) -> None:
+    def _launch_windows_installer(self, installer: Path, sha256: str) -> None:
         if sys.platform != "win32":
             raise AppUpdateError("当前平台不支持 Windows 安装器")
         if not getattr(sys, "frozen", False):
@@ -2538,9 +2667,10 @@ class PetNest:
             os.getpid(),
             restart_path=executable,
         )
+        command.extend(("--sha256", sha256))
         subprocess.Popen(command, cwd=str(updater.parent), close_fds=True)
 
-    def _launch_macos_installer(self, archive: Path) -> None:
+    def _launch_macos_installer(self, archive: Path, sha256: str) -> None:
         if sys.platform != "darwin":
             raise AppUpdateError("当前平台不支持 macOS 更新器")
         if not getattr(sys, "frozen", False):
@@ -2555,14 +2685,15 @@ class PetNest:
         from petnest.core.macos_updater import build_macos_updater_command
 
         command = build_macos_updater_command(updater, archive, target_app, os.getpid())
+        command.extend(("--sha256", sha256))
         subprocess.Popen(command, cwd=str(updater.parent), close_fds=True)
 
-    def _launch_app_installer(self, installer: Path) -> None:
+    def _launch_app_installer(self, installer: Path, sha256: str) -> None:
         if sys.platform == "win32":
-            self._launch_windows_installer(installer)
+            self._launch_windows_installer(installer, sha256)
             return
         if sys.platform == "darwin":
-            self._launch_macos_installer(installer)
+            self._launch_macos_installer(installer, sha256)
             return
         raise AppUpdateError("当前平台不支持程序自动更新")
 
@@ -2571,9 +2702,22 @@ class PetNest:
             try:
                 kind, payload = self._app_update_results.get_nowait()
             except Empty:
+                self._install_when_ready()
                 return
-            if kind == "check" and isinstance(payload, AppUpdateCheckResult):
+            if kind == "prices" and isinstance(payload, codex_pricing.PriceList):
+                if codex_pricing.activate(payload) and self._codex_usage_dialog is not None:
+                    self._codex_usage_dialog.refresh_prices()
+            elif kind == "price-status":
+                if self._settings_center_dialog is not None and not getattr(sys, "frozen", False):
+                    self._settings_center_dialog.set_price_status(bool(payload), codex_pricing.active.version)
+            elif kind == "pet" and isinstance(payload, PreparedPet):
+                self._apply_store_update(payload)
+            elif kind == "hot-finished":
+                self._hot_worker = None
+            elif kind in {"check", "auto-check"} and isinstance(payload, AppUpdateCheckResult):
                 self._app_update_worker = None
+                if payload.skipped:
+                    continue
                 if payload.error:
                     self._pending_app_update = None
                     LOGGER.warning("程序更新检查失败：%s", payload.error)
@@ -2594,6 +2738,8 @@ class PetNest:
                         self._app_update_dialog.set_available(payload.update)
                     if self._settings_center_dialog is not None:
                         self._settings_center_dialog.set_app_update_available(payload.update)
+                    if kind == "auto-check" and self._can_auto_install(payload.update):
+                        self._schedule_app_update_download(payload.update, automatic=True)
             elif kind == "progress" and isinstance(payload, int):
                 if self._app_update_dialog is not None:
                     self._app_update_dialog.set_downloading(payload)
@@ -2608,22 +2754,9 @@ class PetNest:
                     self._settings_center_dialog.set_app_update_error(str(payload))
             elif kind == "downloaded" and isinstance(payload, tuple) and len(payload) == 2:
                 self._app_update_worker = None
-                _info, installer = payload
-                try:
-                    self._launch_app_installer(Path(installer))
-                except Exception as error:  # noqa: BLE001 - current install remains untouched.
-                    LOGGER.exception("无法启动 PetNest 更新安装器")
-                    self._pending_app_update = None
-                    if self._app_update_dialog is not None:
-                        self._app_update_dialog.set_error(str(error) or error.__class__.__name__)
-                    if self._settings_center_dialog is not None:
-                        self._settings_center_dialog.set_app_update_error(str(error) or error.__class__.__name__)
-                    continue
-                if self._app_update_dialog is not None:
-                    self._app_update_dialog.set_finished()
-                if self._settings_center_dialog is not None:
-                    self._settings_center_dialog.set_app_update_finished()
-                self.shutdown()
+                self._ready_update = payload
+                if self._automatic_download and self._settings_center_dialog is not None:
+                    self._settings_center_dialog.set_app_update_waiting(payload[0].version)
 
     def _refresh_resource_directories(self, *, verify_files: bool = True) -> None:
         """切换到新版本目录；当前已应用到系统的光标不在此处强行替换。"""

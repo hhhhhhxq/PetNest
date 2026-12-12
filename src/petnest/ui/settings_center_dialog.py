@@ -1766,6 +1766,18 @@ class SettingsCenterDialog(QDialog):
         self.current_version_label.setCursor(Qt.CursorShape.PointingHandCursor)
         self.current_version_label.clicked.connect(self._handle_version_click)
         card_layout.addWidget(self.current_version_label)
+        self.automatic_updates_input = ToggleSwitch("自动更新", card)
+        self.automatic_updates_input.setChecked(self._settings.automatic_updates)
+        card_layout.addWidget(self.automatic_updates_input)
+        update_hint = QLabel(
+            "启动时及每 30 分钟检查费率、资源和未修改的商店宠物。"
+            + ("程序更新会在关闭其他窗口后自动安装并重启。" if getattr(sys, "frozen", False)
+               else "源码版仅热更新数据，保留本地代码。"),
+            card,
+        )
+        update_hint.setObjectName("mutedLabel")
+        update_hint.setWordWrap(True)
+        card_layout.addWidget(update_hint)
         self.codex_unlock_status_label = QLabel("Codex 用量入口已解锁", card)
         self.codex_unlock_status_label.setObjectName("mutedLabel")
         self.codex_unlock_status_label.hide()
@@ -1864,6 +1876,22 @@ class SettingsCenterDialog(QDialog):
         self.app_update_notes_label.hide()
         self.app_update_progress.hide()
 
+    def set_price_status(self, success: bool | None, version: int) -> None:
+        if not hasattr(self, "app_update_button"):
+            return
+        self.app_update_button.setEnabled(success is not None)
+        self.app_update_button.setText("检查费率和资源" if success is not None else "检查中…")
+        self.app_update_status_label.setText(
+            "正在检查费率和资源…" if success is None else
+            f"当前价目表 v{version}" if success else f"在线价目表暂不可用，继续使用 v{version}"
+        )
+
+    def set_app_update_waiting(self, version: str) -> None:
+        if hasattr(self, "app_update_button"):
+            self.app_update_button.setEnabled(False)
+            self.app_update_button.setText("等待重启")
+            self.app_update_status_label.setText(f"{version} 已下载。关闭设置和其他窗口后将自动安装并重启。")
+
     def set_app_update_finished(self) -> None:
         if not hasattr(self, "app_update_button"):
             return
@@ -1893,6 +1921,7 @@ class SettingsCenterDialog(QDialog):
             always_on_top=self.always_on_top_input.isChecked(),
             click_through_enabled=self.click_through_input.isChecked(),
             quick_notebook_enabled=self.quick_notebook_input.isChecked(),
+            automatic_updates=self.automatic_updates_input.isChecked(),
             run_at_startup=(
                 self.auto_start_input.isChecked()
                 if hasattr(self, "auto_start_input")

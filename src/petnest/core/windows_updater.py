@@ -18,7 +18,7 @@ import sys
 import time
 import uuid
 
-from petnest.core.app_update import AppUpdateError
+from petnest.core.app_update import AppUpdateError, verify_staged_update
 
 
 _SEE_MASK_NOCLOSEPROCESS = 0x00000040
@@ -56,6 +56,7 @@ class UpdaterArguments:
     wait_pid: int
     installer: Path
     restart: Path | None = None
+    sha256: str | None = None
 
 
 def stage_windows_updater(source: Path, staging_directory: Path) -> Path:
@@ -87,7 +88,7 @@ def parse_updater_args(argv: list[str]) -> UpdaterArguments:
     index = 0
     while index < len(argv):
         flag = argv[index]
-        if flag not in {"--wait-pid", "--installer", "--restart"} or index + 1 >= len(argv):
+        if flag not in {"--wait-pid", "--installer", "--restart", "--sha256"} or index + 1 >= len(argv):
             raise AppUpdateError("updater 参数无效")
         if flag in values:
             raise AppUpdateError("updater 参数重复")
@@ -102,7 +103,7 @@ def parse_updater_args(argv: list[str]) -> UpdaterArguments:
     installer = _absolute_path(values.get("--installer"), "安装包")
     restart_value = values.get("--restart")
     restart = _absolute_path(restart_value, "重启路径") if restart_value is not None else None
-    return UpdaterArguments(wait_pid, installer, restart)
+    return UpdaterArguments(wait_pid, installer, restart, values.get("--sha256"))
 
 
 def _absolute_path(value: str | None, label: str) -> Path:
@@ -225,6 +226,8 @@ def run_installer(arguments: UpdaterArguments) -> int:
         raise AppUpdateError("等待 PetNest 退出超时")
     installer_has_exited = False
     try:
+        if arguments.sha256 is not None:
+            verify_staged_update(arguments.installer, arguments.sha256)
         result = _run_elevated_installer(arguments.installer)
         installer_has_exited = True
         return result

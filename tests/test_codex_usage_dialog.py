@@ -19,6 +19,7 @@ from petnest.core.codex_usage import (
     AccountTokenSummary,
     CodexApiPricingBucket,
     CodexAccount,
+    CodexCreditSummary,
     CodexDeviceUsageSnapshot,
     CodexDeviceUsageStore,
     CodexModelUsage,
@@ -190,9 +191,10 @@ def test_dialog_refreshes_quota_tokens_and_account_selector(qtbot: pytest.QtBot,
     assert "+2.5" in dialog.local_quota_change_label.text()
     assert "已更新" in dialog.status_label.text()
     assert dialog.reset_status_card.property("resetState") == "available"
-    assert dialog.reset_status_badge.text() == "可用 1 次"
-    assert "完全重置" in dialog.reset_status_detail_label.text()
-    assert "Codex 官方客户端" in dialog.reset_status_detail_label.text()
+    assert "当前账号" in dialog.reset_status_badge.text()
+    assert "重置卡  1 张" in dialog.reset_status_title_label.text()
+    assert "到期时间" in dialog.reset_status_detail_label.text()
+    assert "Codex 官方客户端" in dialog.reset_status_card.toolTip()
     assert not hasattr(dialog, "reset_action_button")
 
 
@@ -384,7 +386,8 @@ def test_dialog_disables_reset_when_account_has_no_credit(qtbot: pytest.QtBot, t
     dialog._show_report(report)
 
     assert dialog.reset_status_card.property("resetState") == "empty"
-    assert dialog.reset_status_badge.text() == "暂无可用"
+    assert "重置卡  0 张" in dialog.reset_status_title_label.text()
+    assert "暂无可用" in dialog.reset_status_detail_label.text()
 
 
 def test_dialog_explains_unavailable_reset_feature(qtbot: pytest.QtBot, tmp_path: Path) -> None:
@@ -395,8 +398,78 @@ def test_dialog_explains_unavailable_reset_feature(qtbot: pytest.QtBot, tmp_path
     dialog._show_report(report)
 
     assert dialog.reset_status_card.property("resetState") == "unknown"
-    assert dialog.reset_status_badge.text() == "未提供"
+    assert "重置卡  未提供" in dialog.reset_status_title_label.text()
     assert "尚未向该账号提供" in dialog.reset_status_detail_label.text()
+
+
+def test_credit_card_shows_each_available_expiry_and_exact_balance(qtbot, tmp_path):
+    dialog = CodexUsageDialog(tmp_path / "history.json", auto_refresh=False)
+    qtbot.addWidget(dialog)
+    report = _report(tmp_path)
+    card = report.rate_limit_reset_credits.credits[0]
+    early = card.expires_at - timedelta(days=3)
+    report = replace(
+        report, primary_limit=replace(report.primary_limit, credit_balance="12345.678900", has_credits=True),
+        rate_limit_reset_credits=CodexRateLimitResetAvailability(3, (
+            card, replace(card, credit_id="used", status="used"),
+            replace(card, credit_id="earlier", expires_at=early),
+            replace(card, credit_id="no-date", expires_at=None),
+        )),
+    )
+    dialog._show_report(report)
+    assert "3 张" in dialog.reset_status_title_label.text()
+    assert "Credits 余额  12,345.68" in dialog.reset_status_title_label.text()
+    assert "12345.678900" in dialog.reset_status_card.toolTip()
+    detail = dialog.reset_status_detail_label.text()
+    later = card.expires_at.astimezone().strftime("%Y-%m-%d %H:%M")
+    assert detail.count(later) == 1
+    assert detail.index(early.astimezone().strftime("%Y-%m-%d %H:%M")) < detail.index(later)
+    assert "1 张未提供到期时间" in detail
+    dialog._show_report(replace(
+        report, primary_limit=replace(report.primary_limit, unlimited_credits=True),
+        rate_limit_reset_credits=None,
+    ))
+    assert "不限量" in dialog.reset_status_title_label.text()
+    assert "12345" not in dialog.reset_status_card.toolTip()
+    assert later not in dialog.reset_status_detail_label.text()
+
+
+def test_credit_card_uses_latest_dated_summary_for_selected_account_and_cycle(qtbot, tmp_path):
+    path = tmp_path / "history.json"
+    now = datetime.now(UTC)
+    report = replace(_report(tmp_path), fetched_at=now - timedelta(hours=2))
+    report = replace(report, primary_limit=replace(report.primary_limit, credit_balance="19"))
+    history = CodexUsageHistoryStore(path)
+    history.save_report(report)
+    local = history.load_cycles(report.account.key)[0]
+    remote = CodexDeviceUsageSnapshot.from_report(report, device_id="office", device_label="Office")
+    peer = replace(remote, updated_at=(now - timedelta(minutes=5)).isoformat(),
+                   credit_summary=CodexCreditSummary(1, (int(now.timestamp()),), "23.5"))
+    legacy = replace(remote, device_id="old", updated_at=now.isoformat(), credit_summary=None)
+    store = CodexDeviceUsageStore(codex_device_usage_path(path))
+    store.save(peer)
+    store.save(legacy)
+    store.save(replace(peer, account_key="b" * 24, updated_at=now.isoformat(),
+                       credit_summary=CodexCreditSummary(0, (), "0")))
+    dialog = CodexUsageDialog(path, auto_refresh=False, device_id="local")
+    qtbot.addWidget(dialog)
+    dialog._show_snapshot(local)
+    assert "局域网同步" in dialog.reset_status_badge.text()
+    assert "23.5" in dialog.reset_status_title_label.text()
+    assert now.astimezone().strftime("%Y-%m-%d %H:%M") in dialog.reset_status_detail_label.text()
+    dialog._show_remote_cycle((legacy, peer))
+    assert "23.5" in dialog.reset_status_title_label.text()
+    dialog.account_selector.setCurrentIndex(dialog.account_selector.findData("b" * 24))
+    assert "重置卡  0 张" in dialog.reset_status_title_label.text()
+    assert "Credits 余额  0" in dialog.reset_status_title_label.text()
+    assert "23.5" not in dialog.reset_status_card.toolTip()
+    dialog._show_snapshot(replace(local, updated_at=now.isoformat()))
+    assert "历史快照" in dialog.reset_status_badge.text()
+    assert "Credits 余额  19" in dialog.reset_status_title_label.text()
+    dialog._show_remote_cycle((legacy,))
+    assert dialog.reset_status_badge.text() == "未同步"
+    assert "19" not in dialog.reset_status_title_label.text()
+    assert not dialog.reset_status_card.toolTip()
 
 
 def test_claim_pending_button_persists_current_account_claim(
@@ -794,7 +867,8 @@ def test_legacy_remote_model_totals_show_labelled_api_estimates(
 
 @pytest.mark.parametrize(
     ("model", "expected_usd", "input_price"),
-    [("gpt-6.2-astra", "约 $13.72", "输入 $8"),
+    [("gpt-6.3-astra", "约 $13.72", "输入 $8"),
+     ("gpt-6.2-astra", "约 $13.72", "输入 $8"),
      ("gpt-6.2-sol", "约 $3.43", "输入 $2")],
 )
 def test_new_model_details_use_official_standard_api_rates(
@@ -946,6 +1020,8 @@ def test_remote_only_account_is_visible_without_local_login(qtbot: pytest.QtBot,
     assert "局域网" in dialog.account_selector.currentText()
     assert "局域网同步" in dialog.current_account_label.text()
     assert "本机未登录" in dialog.local_scan_label.text()
+    assert "未同步" in dialog.reset_status_badge.text()
+    assert "更新" in dialog.reset_status_detail_label.text()
     remaining = next(
         item
         for item in dialog.findChildren(QLabel, "quotaRemainingLabel")

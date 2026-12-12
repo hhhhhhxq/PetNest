@@ -7,7 +7,7 @@ from Codex's own token-count events under the returned ``codexHome`` directory.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 import hashlib
 import json
@@ -25,9 +25,11 @@ from typing import Any, Callable, Iterable, TextIO
 import uuid
 
 
-# Changes to the weighting rules must increment this so old LAN snapshots
-# cannot be compared with newly calculated estimates.
-CODEX_USAGE_WEIGHT_VERSION = 3
+from petnest.core import codex_pricing
+
+# Bundled version for callers constructing legacy fixtures. Live scans record
+# the actual catalog used, even when a price update arrives mid-scan.
+CODEX_USAGE_WEIGHT_VERSION = codex_pricing.active.version
 
 
 class CodexUsageError(RuntimeError):
@@ -168,6 +170,7 @@ class LocalCodexUsage:
     files_scanned: int = 0
     files_skipped: int = 0
     pending_event_ids: tuple[str, ...] = ()
+    weight_version: int = field(default_factory=lambda: codex_pricing.active.version)
 
     @property
     def scan_status(self) -> str:
@@ -213,6 +216,69 @@ class CodexUsageReport:
     codex_home: Path
     rate_limit_reset_credits: CodexRateLimitResetAvailability | None = None
     account_tokens_warning: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CodexCreditSummary:
+    """Account-wide snapshot. Never persist or send reset IDs or descriptions."""
+
+    reset_count: int | None = None
+    reset_expiries: tuple[int, ...] = ()
+    balance: str | None = None
+    unlimited: bool = False
+
+    @classmethod
+    def from_report(cls, report: CodexUsageReport) -> "CodexCreditSummary":
+        availability = report.rate_limit_reset_credits
+        expiries = ()
+        if availability is not None:
+            expiries = tuple(sorted(
+                int(item.expires_at.timestamp()) for item in availability.credits
+                if item.status.casefold() == "available" and item.expires_at is not None
+                and 0 < item.expires_at.timestamp() <= 4_102_444_800
+            )[:availability.available_count])
+        limit = report.primary_limit
+        return cls(
+            reset_count=availability.available_count if availability is not None else None,
+            reset_expiries=expiries,
+            balance=_credit_balance(limit.credit_balance),
+            unlimited=limit.unlimited_credits,
+        )
+
+    @classmethod
+    def parse(cls, raw: object) -> "CodexCreditSummary | None":
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("Codex 余额信息无效")
+        count = raw.get("reset_count")
+        expiries = raw.get("reset_expiries", ())
+        balance = raw.get("balance")
+        unlimited = raw.get("unlimited", False)
+        if count is not None and (type(count) is not int or not 0 <= count <= 10**9):
+            raise ValueError("重置卡数量无效")
+        if (
+            not isinstance(expiries, (list, tuple)) or len(expiries) > min(count or 0, 50)
+            or any(type(t) is not int or not 0 < t <= 4_102_444_800 for t in expiries)
+        ):
+            raise ValueError("重置卡到期时间无效")
+        if not isinstance(unlimited, bool) or (balance is not None and _credit_balance(balance) is None):
+            raise ValueError("Credits 余额无效")
+        return cls(count, tuple(sorted(expiries)), balance, unlimited)
+
+
+def _stored_credit_summary(raw: object) -> CodexCreditSummary | None:
+    try:
+        return CodexCreditSummary.parse(raw)
+    except ValueError:
+        # Keep older token history usable even if this optional field is damaged.
+        return None
+
+
+def _credit_balance(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,20}(?:\.[0-9]{1,20})?", value):
+        return value
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,6 +786,7 @@ def scan_local_codex_usage(
     Embedded rate-limit data is supporting evidence because Codex can attach a
     Spark/Bengalfox limit snapshot to an ordinary model token event.
     """
+    prices = codex_pricing.active
     window = rate_limit.primary
     if window is None or window.resets_at is None or window.starts_at is None:
         return LocalCodexUsage()
@@ -854,7 +921,7 @@ def scan_local_codex_usage(
                     counters["input"] = int(counters["input"]) + event.usage.input_tokens
                     counters["cached"] = int(counters["cached"]) + event.usage.cached_input_tokens
                     counters["output"] = int(counters["output"]) + event.usage.output_tokens
-                    pricing = _api_pricing_for_event(current_model, event, current_turn_speed)
+                    pricing = _api_pricing_for_event(current_model, event, current_turn_speed, prices)
                     key = (pricing.speed, pricing.context)
                     previous = counters["api_pricing"].get(key)
                     counters["api_pricing"][key] = pricing if previous is None else CodexApiPricingBucket(
@@ -865,7 +932,7 @@ def scan_local_codex_usage(
                         priced_tokens=previous.priced_tokens + pricing.priced_tokens,
                         reference_usd=previous.reference_usd + pricing.reference_usd,
                     )
-                    weighted = _weighted_credits(current_model, event.usage, current_turn_speed)
+                    weighted = _weighted_credits(current_model, event.usage, current_turn_speed, prices)
                     if weighted is None:
                         weighted_complete = False
                         counters["complete"] = False
@@ -916,6 +983,7 @@ def scan_local_codex_usage(
         files_scanned=scanned,
         files_skipped=skipped,
         pending_event_ids=tuple(pending_event_ids),
+        weight_version=prices.version,
     )
 
 
@@ -949,6 +1017,7 @@ class CodexAccountSnapshot:
     local_pending_tokens: int = 0
     local_anomaly_tokens: int = 0
     finalized: bool = False
+    credit_summary: CodexCreditSummary | None = None
 
     @classmethod
     def from_report(cls, report: CodexUsageReport) -> "CodexAccountSnapshot":
@@ -957,6 +1026,7 @@ class CodexAccountSnapshot:
             raise ValueError("Codex 主额度没有可保存的时间窗口")
         local = report.local_usage.tokens
         return cls(
+            credit_summary=CodexCreditSummary.from_report(report),
             account_key=report.account.key,
             account_label=report.account.label,
             plan_type=report.account.plan_type,
@@ -981,7 +1051,7 @@ class CodexAccountSnapshot:
             local_scan_status=report.local_usage.scan_status,
             local_weighted_credits=report.local_usage.weighted_credits,
             local_weighted_complete=report.local_usage.weighted_complete,
-            local_weight_version=CODEX_USAGE_WEIGHT_VERSION,
+            local_weight_version=report.local_usage.weight_version,
             local_pending_tokens=report.local_usage.pending_tokens.total_tokens,
             local_anomaly_tokens=report.local_usage.anomaly_tokens.total_tokens,
             finalized=False,
@@ -1039,6 +1109,7 @@ class CodexUsageHistoryStore:
                     normalized["local_reasoning_usage"] = _parse_reasoning_usage(
                         normalized.get("local_reasoning_usage")
                     )
+                    normalized["credit_summary"] = _stored_credit_summary(normalized.get("credit_summary"))
                     snapshot = CodexAccountSnapshot(**normalized)
                 except (TypeError, ValueError):
                     continue
@@ -1155,7 +1226,7 @@ class CodexUsageHistoryStore:
                     local_scan_status=local_usage.scan_status,
                     local_weighted_credits=local_usage.weighted_credits,
                     local_weighted_complete=local_usage.weighted_complete,
-                    local_weight_version=CODEX_USAGE_WEIGHT_VERSION,
+                    local_weight_version=local_usage.weight_version,
                     local_pending_tokens=local_usage.pending_tokens.total_tokens,
                     local_anomaly_tokens=local_usage.anomaly_tokens.total_tokens,
                     finalized=True,
@@ -1211,6 +1282,7 @@ class CodexDeviceUsageSnapshot:
     weight_version: int | None = None
     pending_tokens: int = 0
     anomaly_tokens: int = 0
+    credit_summary: CodexCreditSummary | None = None
 
     @property
     def tokens(self) -> CodexTokenUsage:
@@ -1243,6 +1315,7 @@ class CodexDeviceUsageSnapshot:
             raise ValueError("本机设备名称无效")
         tokens = report.local_usage.tokens
         return cls(
+            credit_summary=CodexCreditSummary.from_report(report),
             account_key=report.account.key,
             device_id=normalized_device_id,
             device_label=normalized_label[:40],
@@ -1270,7 +1343,7 @@ class CodexDeviceUsageSnapshot:
             scan_status=report.local_usage.scan_status,
             weighted_credits=report.local_usage.weighted_credits,
             weighted_complete=report.local_usage.weighted_complete,
-            weight_version=CODEX_USAGE_WEIGHT_VERSION,
+            weight_version=report.local_usage.weight_version,
             pending_tokens=report.local_usage.pending_tokens.total_tokens,
             anomaly_tokens=report.local_usage.anomaly_tokens.total_tokens,
         )
@@ -1406,6 +1479,7 @@ class CodexDeviceUsageStore:
                 normalized["reasoning_usage"] = _parse_reasoning_usage(
                     normalized.get("reasoning_usage")
                 )
+                normalized["credit_summary"] = _stored_credit_summary(normalized.get("credit_summary"))
                 snapshot = CodexDeviceUsageSnapshot(**normalized)
             except (TypeError, ValueError):
                 continue
@@ -1666,8 +1740,8 @@ def _parse_rate_limit_reset_availability(
     raw = payload.get("rateLimitResetCredits")
     if not isinstance(raw, dict):
         return None
-    available_count = _integer(raw.get("availableCount"))
-    if available_count is None or not 0 <= available_count <= 10**9:
+    available_count = raw.get("availableCount")
+    if type(available_count) is not int or not 0 <= available_count <= 10**9:
         return None
     parsed: list[CodexRateLimitResetCredit] = []
     credits = raw.get("credits")
@@ -1716,7 +1790,7 @@ def _rate_limit(key: str, raw: dict[str, Any]) -> CodexRateLimit:
         secondary=_rate_window(raw.get("secondary")),
         credit_balance=str(credits["balance"]) if credits.get("balance") is not None else None,
         has_credits=bool(credits.get("hasCredits", False)),
-        unlimited_credits=bool(credits.get("unlimited", False)),
+        unlimited_credits=credits.get("unlimited") is True,
     )
 
 
@@ -2121,52 +2195,12 @@ def _inside_account_interval(
     return False
 
 
-# Standard Codex credit rates per 1M tokens used as relative weights, not as
-# an assertion of actual subscription charges. The fast multipliers below
-# approximate included subscription usage, whose exact model weights are not
-# published. https://learn.chatgpt.com/docs/pricing (2026-11-17)
-_MODEL_CREDIT_RATES: dict[str, tuple[float, float, float]] = {
-    "gpt-6.2-astra": (200.0, 10.0, 1000.0),
-    "gpt-6.2-sol": (50.0, 2.5, 250.0),
-    "gpt-6-astra": (250.0, 25.0, 1250.0),
-    "gpt-6.1-sol": (50.0, 2.5, 250.0),
-    "gpt-6.1-terra": (25.0, 1.25, 125.0),
-    "gpt-6-sol": (50.0, 5.0, 250.0),
-    "gpt-6-luna": (2.5, 0.25, 12.5),
-    "gpt-5.6-sol": (100.0, 10.0, 500.0),
-    "gpt-5.6-terra": (50.0, 5.0, 300.0),
-    "gpt-5.6-luna": (5.0, 0.5, 30.0),
-    "gpt-5.5": (125.0, 12.5, 750.0),
-    "gpt-5.4": (62.5, 6.25, 375.0),
-    "gpt-5.4-mini": (18.75, 1.875, 113.0),
-    "gpt-5.3-codex": (43.75, 4.375, 350.0),
-}
-
-# Standard, short-context API prices per million input, cached input and
-# output tokens. These are a comparison, not a ChatGPT subscription bill.
-# https://developers.openai.com/api/docs/models/gpt-6.2-astra
-# https://developers.openai.com/api/docs/models/gpt-6.2-sol (2026-11-17)
-_MODEL_API_USD_RATES: dict[str, tuple[float, float, float]] = {
-    "gpt-6.2-astra": (8.0, 0.40, 40.0),
-    "gpt-6.2-sol": (2.0, 0.10, 10.0),
-    "gpt-6-astra": (10.0, 1.0, 50.0),
-    "gpt-6.1-sol": (2.0, 0.10, 10.0),
-    "gpt-6.1-terra": (1.0, 0.05, 5.0),
-    "gpt-6-sol": (2.0, 0.20, 10.0),
-    "gpt-6-luna": (0.10, 0.01, 0.50),
-    "gpt-5.6-sol": (4.0, 0.40, 20.0),
-    "gpt-5.6-terra": (2.0, 0.20, 12.0),
-    "gpt-5.6-luna": (0.20, 0.02, 1.20),
-    "gpt-5.5": (5.0, 0.50, 30.0),
-    "gpt-5.4": (2.50, 0.25, 15.0),
-    "gpt-5.4-mini": (0.75, 0.075, 4.50),
-    "gpt-5.3-codex": (1.75, 0.175, 14.0),
-}
-
-
+# Per million noncached input, cached input and output tokens.
+# https://learn.chatgpt.com/docs/pricing and https://developers.openai.com/api/docs/pricing
 def codex_model_api_rates(model: str) -> tuple[float, float, float] | None:
     """Standard short-context USD rates per 1M tokens for a known model."""
-    return _MODEL_API_USD_RATES.get(model.strip().casefold())
+    price = codex_pricing.active.models.get(model.strip().casefold())
+    return price.usd if price else None
 
 
 def estimate_codex_standard_api_usd(model: CodexModelUsage) -> float | None:
@@ -2184,16 +2218,6 @@ def estimate_codex_standard_api_usd(model: CodexModelUsage) -> float | None:
     ) / 1_000_000
 
 
-_API_CONTEXT_272K_MODELS = frozenset({
-    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol",
-    "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
-})
-_API_ULTRAFAST_MODELS = frozenset({
-    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol",
-})
-_API_FLEX_MODELS = frozenset({
-    "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
-})
 _API_ULTRAFAST_PROMOTION_END = datetime(2027, 3, 1, 8, tzinfo=UTC)
 
 
@@ -2204,7 +2228,7 @@ def _api_usage_int(value: object) -> int | None:
 
 
 def _api_pricing_for_event(
-    model: str, event: _LocalTokenEvent, speed: str,
+    model: str, event: _LocalTokenEvent, speed: str, prices: codex_pricing.PriceList | None = None,
 ) -> CodexApiPricingBucket:
     """Price only fields supported by the event; the result is not a bill.
 
@@ -2223,18 +2247,20 @@ def _api_pricing_for_event(
     output_tokens = _api_usage_int(last.get("output_tokens"))
     cached = _api_usage_int(last.get("cached_input_tokens", details.get("cached_tokens")))
     cache_write = _api_usage_int(last.get("cache_write_input_tokens", details.get("cache_write_tokens")))
+    price = (prices or codex_pricing.active).models.get(model)
+    threshold = price.context if price else None
     context = (
-        ("long" if input_tokens > 272_000 else "short")
-        if input_tokens is not None and model in _API_CONTEXT_272K_MODELS
+        ("long" if input_tokens > threshold else "short")
+        if input_tokens is not None and threshold is not None
         else "unknown"
     )
-    rates = _MODEL_API_USD_RATES.get(model)
+    rates = price.usd if price else None
     multiplier = {
         "standard": 1.0, "fast": 2.0, "batch": 0.5, "flex": 0.5,
     }.get(normalized_speed)
-    if normalized_speed == "flex" and model not in _API_FLEX_MODELS:
+    if normalized_speed == "flex" and (not price or not price.flex):
         multiplier = None
-    if normalized_speed == "ultrafast" and model in _API_ULTRAFAST_MODELS:
+    if normalized_speed == "ultrafast" and price and price.ultrafast:
         multiplier = (
             3.0 if model in {"gpt-6.2-astra", "gpt-6.2-sol"}
             and event.timestamp < _API_ULTRAFAST_PROMOTION_END else 6.0
@@ -2242,7 +2268,7 @@ def _api_pricing_for_event(
     total = event.usage.total_tokens
     priced_tokens = 0
     amount = 0.0
-    if (rates is not None and model in _API_CONTEXT_272K_MODELS and multiplier is not None
+    if (rates is not None and threshold is not None and multiplier is not None
             and input_tokens is not None and output_tokens is not None
             and total == input_tokens + output_tokens):
         input_rate, cached_rate, output_rate = rates
@@ -2334,7 +2360,8 @@ def estimate_codex_api_reference(
     fast = max(0, fast_uses)
     normal = max(0, standard_uses)
     speed_total = fast + normal
-    if speed_total and model.model.strip().casefold() in _API_CONTEXT_272K_MODELS:
+    price = codex_pricing.active.models.get(model.model.strip().casefold())
+    if speed_total and price and price.context:
         # The supported models have a Fast API rate of 2x standard. A legacy
         # fast_uses count can also include Ultrafast and is not per-model.
         return CodexApiReferenceEstimate(
@@ -2343,22 +2370,21 @@ def estimate_codex_api_reference(
     return CodexApiReferenceEstimate(standard, 0, True, "standard", token_basis)
 
 
-def _weighted_credits(model: str, usage: CodexTokenUsage, speed: str) -> float | None:
+def _weighted_credits(
+    model: str, usage: CodexTokenUsage, speed: str, prices: codex_pricing.PriceList | None = None,
+) -> float | None:
     """Return a quota-comparison weight, not a paid-credit charge or bill.
 
     Speed multipliers are for included subscription usage. Purchased credits
     and API-key sessions have different billing rules.
     """
-    normalized = model.strip().casefold()
-    rates = _MODEL_CREDIT_RATES.get(normalized)
-    if rates is None:
+    price = (prices or codex_pricing.active).models.get(model.strip().casefold())
+    if not price:
         return None
-    if speed not in {"default", "fast", "priority", "ultrafast"}:
+    factor = {"default": 1.0, "fast": price.fast, "priority": price.fast, "ultrafast": price.ultrafast}.get(speed)
+    if factor is None:
         return None
-    if speed == "ultrafast" and normalized not in {
-        "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol",
-    }:
-        return None
+    rates = price.credits
     if usage.total_tokens > 0 and not any(
         (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens)
     ):
@@ -2370,28 +2396,7 @@ def _weighted_credits(model: str, usage: CodexTokenUsage, speed: str) -> float |
         + usage.cached_input_tokens * cached_rate
         + usage.output_tokens * output_rate
     ) / 1_000_000
-    if speed in {"fast", "priority"}:
-        factors = {
-            "gpt-6.2-astra": 2.0,
-            "gpt-6.2-sol": 2.0,
-            "gpt-6-astra": 2.5,
-            "gpt-6.1-sol": 2.5,
-            "gpt-6.1-terra": 2.5,
-            "gpt-6-sol": 2.5,
-            "gpt-6-luna": 2.5,
-            "gpt-5.6-sol": 2.5,
-            "gpt-5.6-terra": 2.5,
-            "gpt-5.6-luna": 2.5,
-            "gpt-5.5": 2.5,
-            "gpt-5.4": 2.0,
-        }
-        factor = factors.get(normalized)
-        if factor is None:
-            return None
-        weighted *= factor
-    elif speed == "ultrafast":
-        weighted *= 6.0 if normalized in {"gpt-6.2-astra", "gpt-6.2-sol"} else 8.0
-    return weighted
+    return weighted * factor
 
 
 @dataclass(frozen=True, slots=True)
@@ -2448,7 +2453,7 @@ def estimate_codex_device_weight(
     estimated using this device's average known-model weight per token.
     """
     if (
-        weight_version == CODEX_USAGE_WEIGHT_VERSION
+        weight_version == codex_pricing.active.version
         and weighted_complete
         and weighted_credits is not None
         and weighted_credits > 0
@@ -2756,6 +2761,7 @@ __all__ = [
     "CodexApiReferenceEstimate",
     "CodexManualAttributionStore",
     "CodexAccountSnapshot",
+    "CodexCreditSummary",
     "CodexDeviceUsageSnapshot",
     "CodexDeviceUsageStore",
     "CodexModelUsage",

@@ -181,6 +181,30 @@ def parse_update_manifest(
     )
 
 
+def is_official_build(info: AppUpdateInfo, platform_name: str, machine: str) -> bool:
+    """Only the project's matching stable release can be installed unattended."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", info.version):
+        return False
+    if platform_name == "win32" and info.platform == "windows-x64":
+        name = f"PetNest-Setup-{info.version}.exe"
+    elif platform_name == "darwin":
+        arch = "arm64" if machine == "arm64" else "x64"
+        if info.platform != f"macos-{arch}":
+            return False
+        name = f"PetNest-macOS-{arch}-{info.version}.zip"
+    else:
+        return False
+    return info.asset.url == f"https://github.com/hhhhhhxq/PetNest/releases/download/v{info.version}/{name}"
+
+
+def verify_staged_update(path: Path, expected_digest: str) -> None:
+    if path.is_symlink() or not path.is_file() or not _SHA256_RE.fullmatch(expected_digest):
+        raise AppUpdateError("更新包或摘要无效")
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_digest.casefold():
+            raise AppUpdateError("更新包 SHA-256 校验失败")
+
+
 def _read_limited(stream: BinaryIO, limit: int) -> bytes:
     chunks: list[bytes] = []
     total = 0

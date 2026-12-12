@@ -67,6 +67,7 @@ class Settings:
     system_bored_seconds: int = 20
     system_sleep_seconds: int = 35
     run_at_startup: bool = False
+    automatic_updates: bool = True
     pets_root: str | None = None
     nickname: str = ""
     device_id: str = ""
@@ -128,6 +129,7 @@ class Settings:
         for name, default in (
             ("click_through_enabled", False),
             ("quick_notebook_enabled", False),
+            ("automatic_updates", True),
             ("keyboard_working_enabled", False),
             ("codex_link_enabled", True),
             ("codex_link_show_attention_bubbles", True),

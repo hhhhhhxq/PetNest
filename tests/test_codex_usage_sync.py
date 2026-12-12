@@ -16,12 +16,16 @@ from petnest.core.codex_usage import (
     AccountTokenSummary,
     CodexApiPricingBucket,
     CodexAccount,
+    CodexCreditSummary,
     CodexDeviceUsageSnapshot,
     CodexDeviceUsageStore,
     CodexModelUsage,
     CodexReasoningUsage,
     CodexRateLimit,
+    CodexRateLimitResetAvailability,
+    CodexRateLimitResetCredit,
     CodexRateWindow,
+    CodexUsageHistoryStore,
     CodexTokenUsage,
     CodexUsageReport,
     LocalCodexUsage,
@@ -161,6 +165,50 @@ def test_sync_packet_round_trip_keeps_only_validated_numeric_snapshot() -> None:
             LanPacketCodec.encode(packet),
             local_device_id="receiver",
         )
+
+
+def test_credit_summary_round_trip_and_legacy_packets(tmp_path):
+    now = datetime.now(UTC).replace(microsecond=0)
+    report = _report(tmp_path, total_tokens=500, reset=now + timedelta(days=6))
+    report = replace(
+        report, fetched_at=now,
+        primary_limit=replace(report.primary_limit, credit_balance="245.12500", has_credits=True),
+        rate_limit_reset_credits=CodexRateLimitResetAvailability(2, (
+            CodexRateLimitResetCredit("private-id", "reset", "available",
+                                      expires_at=now + timedelta(days=2), description="private-note"),
+            CodexRateLimitResetCredit("used-id", "reset", "used", expires_at=now),
+            CodexRateLimitResetCredit("early-id", "reset", "available", expires_at=now + timedelta(days=1)),
+        )),
+    )
+    expected = CodexCreditSummary(2, (int(now.timestamp()) + 86400, int(now.timestamp()) + 172800), "245.12500")
+    history = CodexUsageHistoryStore(tmp_path / "history.json")
+    history.save_report(report)
+    assert history.load()[0].credit_summary == expected
+    snapshot = CodexDeviceUsageSnapshot.from_report(report, device_id="sender", device_label="Home")
+    packet = LanPacketCodec.codex_usage_sync(
+        kind="codex_usage_sync_response", request_id="request-1", target_device_id="receiver", snapshot=snapshot,
+    )
+
+    def decode():
+        return LanPacketCodec.decode_codex_usage_sync(
+            LanPacketCodec.encode(packet), local_device_id="receiver",
+        ).snapshot
+
+    received = decode()
+    assert received.credit_summary == expected
+    store = CodexDeviceUsageStore(tmp_path / "devices.json")
+    store.save(received)
+    assert store.load()[0].credit_summary == expected
+    for data in (LanPacketCodec.encode(packet), store.path.read_bytes(), history.path.read_bytes()):
+        assert b"private-id" not in data and b"private-note" not in data and b"early-id" not in data
+    summary = packet.pop("credit_summary")
+    assert decode().credit_summary is None
+    for bad in ({"reset_count": True}, {"reset_count": -1}, {"balance": "NaN"},
+                {"balance": "arbitrary text"}, {"reset_expiries": [False]}, {"unlimited": 1},
+                {"reset_expiries": [2_000_000_000] * 3}):
+        packet["credit_summary"] = {**summary, **bad}
+        with pytest.raises(LanProtocolError):
+            decode()
 
 
 def test_large_pricing_details_do_not_break_lan_sync() -> None:
@@ -330,6 +378,10 @@ def test_lan_peers_exchange_different_accounts_without_merging_them(qtbot, tmp_p
     second_report = replace(
         _report(tmp_path / "second-home", total_tokens=2_000, reset=reset),
         account=CodexAccount("b" * 24, "ot*****@example.com", "pro"),
+        primary_limit=replace(first_report.primary_limit, credit_balance="42.50", has_credits=True),
+        rate_limit_reset_credits=CodexRateLimitResetAvailability(1, (
+            CodexRateLimitResetCredit("unused-id", "reset", "available", expires_at=reset),
+        )),
     )
 
     class FirstClient:
@@ -381,7 +433,11 @@ def test_lan_peers_exchange_different_accounts_without_merging_them(qtbot, tmp_p
     assert first_store.load(account_key="b" * 24)[0].device_id == "second-device"
     assert first_store.load(account_key="b" * 24)[0].account_label == "ot*****@example.com"
     assert first_store.load(account_key="b" * 24)[0].account_used_percent == 4
+    assert first_store.load(account_key="b" * 24)[0].credit_summary == CodexCreditSummary(
+        1, (int(reset.timestamp()),), "42.50",
+    )
     assert second_store.load(account_key="a" * 24)[0].device_id == "first-device"
+    assert second_store.load(account_key="a" * 24)[0].credit_summary == CodexCreditSummary()
 
     first_sync.stop()
     second_sync.stop()

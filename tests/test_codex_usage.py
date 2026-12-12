@@ -425,7 +425,7 @@ def test_client_reads_weekly_quota_and_only_current_account_window_tokens(tmp_pa
             input_tokens=1_400,
             cached_input_tokens=300,
             output_tokens=300,
-            weighted_credits=pytest.approx(0.398),
+            weighted_credits=pytest.approx(0.55375),
         ),
     )
     assert report.local_usage.fast_uses == 1
@@ -635,7 +635,7 @@ def test_explicit_model_accepts_codex_sub_limit_and_is_weighted(tmp_path: Path) 
     assert usage.fast_uses == 1
     assert usage.reasoning_usage == (CodexReasoningUsage("unknown", uses=1),)
     assert usage.weighted_complete
-    assert usage.weighted_credits == pytest.approx(0.4325)
+    assert usage.weighted_credits == pytest.approx(0.603125)
     assert tuple(replace(item, api_pricing=()) for item in usage.model_usage) == (
         CodexModelUsage(
             "gpt-5.6-sol",
@@ -644,7 +644,7 @@ def test_explicit_model_accepts_codex_sub_limit_and_is_weighted(tmp_path: Path) 
             input_tokens=1_000,
             cached_input_tokens=300,
             output_tokens=200,
-            weighted_credits=pytest.approx(0.4325),
+            weighted_credits=pytest.approx(0.603125),
         ),
     )
 
@@ -652,6 +652,8 @@ def test_explicit_model_accepts_codex_sub_limit_and_is_weighted(tmp_path: Path) 
 @pytest.mark.parametrize(
     ("model", "speed", "expected"),
     [
+        ("gpt-6.3-astra", "default", 0.262),
+        ("gpt-6.3-astra", "fast", 0.524),
         ("gpt-6.2-astra", "default", 0.262),
         ("gpt-6.2-astra", "fast", 0.524),
         ("gpt-6.2-astra", "ultrafast", 1.572),
@@ -720,6 +722,8 @@ def test_standard_api_dollar_estimate_distinguishes_cached_input_and_output() ->
     assert estimate_codex_standard_api_usd(sol) == pytest.approx(3.43)
     assert estimate_codex_standard_api_usd(astra) == pytest.approx(17.3)
     assert estimate_codex_standard_api_usd(new_astra) == pytest.approx(13.72)
+    assert estimate_codex_standard_api_usd(replace(sol, model="gpt-6.3-astra")) == pytest.approx(13.72)
+    assert estimate_codex_standard_api_usd(replace(sol, model="gpt-5.6-sol")) == pytest.approx(9.65)
     assert estimate_codex_standard_api_usd(new_sol) == pytest.approx(3.43)
     assert estimate_codex_standard_api_usd(replace(sol, model="codex-auto-review")) is None
     assert estimate_codex_standard_api_usd(replace(sol, input_tokens=0)) is None
@@ -814,6 +818,33 @@ def test_api_pricing_uses_per_request_speed_and_context(speed, input_tokens, con
     assert bucket.context == context
     assert bucket.priced_tokens == input_tokens + 100
     assert bucket.reference_usd == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("speed", "expected"),
+    [("default", 4.327616), ("priority", 8.655232), ("batch", 2.163808)],
+)
+def test_astra_63_long_context_api_rates(speed: str, expected: float) -> None:
+    bucket = _api_bucket_for_test(
+        {"input_tokens": 272_001, "cached_input_tokens": 2_000,
+         "cache_write_input_tokens": 0, "output_tokens": 100, "total_tokens": 272_101},
+        speed, model="gpt-6.3-astra",
+    )
+    assert bucket.context == "long"
+    assert bucket.priced_tokens == 272_101
+    assert bucket.reference_usd == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("speed", ["ultrafast", "flex"])
+def test_astra_63_unsupported_speeds_have_no_rate(speed: str) -> None:
+    usage = CodexTokenUsage(input_tokens=1_000, total_tokens=1_000)
+    assert codex_usage_module._weighted_credits("gpt-6.3-astra", usage, speed) is None
+    bucket = _api_bucket_for_test(
+        {"input_tokens": 1_000, "cached_input_tokens": 0,
+         "cache_write_input_tokens": 0, "output_tokens": 0, "total_tokens": 1_000},
+        speed, model="gpt-6.3-astra",
+    )
+    assert bucket.priced_tokens == 0
 
 
 def test_api_flex_pricing_requires_a_supported_model() -> None:
@@ -956,15 +987,19 @@ def test_legacy_weight_uses_model_breakdown_speed_mix_and_unknown_model_share() 
     assert breakdown.approximate
 
 
-def test_older_snapshot_reconstructs_new_model_using_current_rates() -> None:
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("gpt-6.2-astra", 300), ("gpt-6.3-astra", 300), ("gpt-5.6-sol", 218.75)],
+)
+def test_older_snapshot_reconstructs_new_model_using_current_rates(name: str, expected: float) -> None:
     tokens = CodexTokenUsage(input_tokens=1_000_000, total_tokens=1_000_000)
-    model = CodexModelUsage("gpt-6.2-astra", uses=2, total_tokens=1_000_000, input_tokens=1_000_000)
+    model = CodexModelUsage(name, uses=2, total_tokens=1_000_000, input_tokens=1_000_000)
     estimate = estimate_codex_device_weight(
         tokens, (model,), fast_uses=1, standard_uses=1,
         weighted_credits=9999, weighted_complete=True,
         weight_version=CODEX_USAGE_WEIGHT_VERSION - 1,
     )
-    assert estimate.value == pytest.approx(300)
+    assert estimate.value == pytest.approx(expected)
     assert estimate.approximate
 
 

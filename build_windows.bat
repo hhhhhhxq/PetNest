@@ -7,7 +7,7 @@ if not exist ".venv\Scripts\python.exe" (
 call .venv\Scripts\activate.bat
 rem Do not collect incompatible DLLs from unrelated tools on the caller's PATH.
 set "PATH=%VIRTUAL_ENV%\Scripts;%SystemRoot%\System32;%SystemRoot%;%SystemRoot%\System32\Wbem"
-set "RESOURCE_DATA=--add-data assets;assets --add-data pets\sample_pet;pets\sample_pet --add-data pets\keyboard_cat;pets\keyboard_cat"
+set "RESOURCE_DATA=--add-data assets;assets --add-data src\petnest\core\codex-pricing.json;petnest\core --add-data pets\sample_pet;pets\sample_pet --add-data pets\keyboard_cat;pets\keyboard_cat"
 if exist "effects" set "RESOURCE_DATA=%RESOURCE_DATA% --add-data effects;effects"
 if defined PETNEST_FIREBASE_CONFIG if not exist "%PETNEST_FIREBASE_CONFIG%" (
   echo PETNEST_FIREBASE_CONFIG does not point to a readable file.
@@ -31,3 +31,7 @@ if not exist "%ISCC%" (
   exit /b 1
 )
 "%ISCC%" installer\PetNest.iss
+if errorlevel 1 exit /b 1
+for /f "delims=" %%v in ('python -c "import sys; sys.path.insert(0, 'src'); import petnest; print(petnest.__version__)"') do set "VERSION=%%v"
+if not defined VERSION exit /b 1
+python tools\create_app_update_manifest.py --version %VERSION% --installer "dist\installer\PetNest-Setup-%VERSION%.exe" --output dist\installer\app-update.json --notes-file "docs\release-notes-%VERSION%.txt" --url "https://github.com/hhhhhhxq/PetNest/releases/download/v%VERSION%/PetNest-Setup-%VERSION%.exe"

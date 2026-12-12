@@ -25,4 +25,7 @@ def test_macos_build_includes_google_services_when_present() -> None:
     assert "PetNestUpdater" in contents
     assert "src/petnest_launcher.py" in contents
     assert "codesign --force --deep --sign -" in contents
-    assert "PetNest-macOS-x64-$VERSION.zip" in contents
+    assert "PetNest-macOS-$ARCH-$VERSION.zip" in contents
+    assert "app-update-macos-arm64.json" in contents
+    assert "app-update-macos.json" in contents
+    assert "codex-pricing.json:petnest/core" in contents

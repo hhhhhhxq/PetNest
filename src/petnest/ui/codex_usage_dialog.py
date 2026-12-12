@@ -35,9 +35,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from petnest.core import codex_pricing
 from petnest.core.codex_usage import (
-    CODEX_USAGE_WEIGHT_VERSION,
     CodexAccountSnapshot,
+    CodexCreditSummary,
+    CodexDeviceUsageSnapshot,
     CodexDeviceUsageStore,
     CodexModelUsage,
     CodexReasoningUsage,
@@ -112,6 +114,7 @@ class CodexUsageDialog(QDialog):
         self._on_report = on_report
         self._results: Queue[tuple[str, object, str]] = Queue()
         self._worker: Thread | None = None
+        self._price_refresh = False
         self._auto_refresh = auto_refresh
         self._last_refresh_at: float | None = None
         self._live_report: CodexUsageReport | None = None
@@ -213,13 +216,15 @@ class CodexUsageDialog(QDialog):
         reset_status_layout.setSpacing(14)
         reset_status_copy = QVBoxLayout()
         reset_status_copy.setSpacing(4)
-        self.reset_status_title_label = QLabel("Codex 使用限额重置", self.reset_status_card)
-        self.reset_status_title_label.setStyleSheet("font-size: 16px; font-weight: 700;")
+        self.reset_status_title_label = QLabel(self.reset_status_card)
+        self.reset_status_title_label.setWordWrap(True)
+        self.reset_status_title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.reset_status_detail_label = QLabel(
-            "刷新后检查当前账号是否有可使用的限额重置额度。",
+            "刷新后查看重置卡到期时间和 Credits 余额。",
             self.reset_status_card,
         )
         self.reset_status_detail_label.setWordWrap(True)
+        self.reset_status_detail_label.setTextFormat(Qt.TextFormat.PlainText)
         reset_status_copy.addWidget(self.reset_status_title_label)
         reset_status_copy.addWidget(self.reset_status_detail_label)
         reset_status_layout.addLayout(reset_status_copy, 1)
@@ -231,7 +236,7 @@ class CodexUsageDialog(QDialog):
         self._set_reset_credit_status(
             "pending",
             "等待刷新",
-            "刷新后检查当前账号是否有可使用的限额重置额度。",
+            "刷新后查看重置卡到期时间和 Credits 余额。",
         )
         root.addWidget(self.reset_status_card)
 
@@ -416,6 +421,13 @@ class CodexUsageDialog(QDialog):
         label.setWordWrap(True)
         return label
 
+    def refresh_prices(self) -> None:
+        self._price_refresh = True
+        if self.isVisible():
+            self.refresh_usage()
+        else:
+            self._last_refresh_at = None
+
     def refresh_usage(self) -> None:
         # A finished worker may still have an undelivered result in the queue.
         if self._worker is not None:
@@ -427,7 +439,7 @@ class CodexUsageDialog(QDialog):
         self._set_reset_credit_status(
             "pending",
             "检查中",
-            "正在读取 Codex 返回的限额重置额度…",
+            "正在读取重置卡和 Credits 余额…",
         )
         self._worker = Thread(target=self._fetch_worker, name="petnest-codex-usage", daemon=True)
         self._worker.start()
@@ -506,7 +518,7 @@ class CodexUsageDialog(QDialog):
             self._set_reset_credit_status(
                 "unknown",
                 "无法读取",
-                "Codex 用量读取失败，暂时无法检查限额重置额度。",
+                "Codex 用量读取失败，暂时无法查看重置卡和 Credits 余额。",
             )
             return
         if not isinstance(payload, CodexUsageReport):
@@ -515,14 +527,22 @@ class CodexUsageDialog(QDialog):
             self._set_reset_credit_status(
                 "unknown",
                 "无法读取",
-                "Codex 用量结果格式无效，暂时无法检查限额重置额度。",
+                "Codex 用量结果格式无效，暂时无法查看重置卡和 Credits 余额。",
             )
+            return
+        if self._price_refresh and payload.local_usage.weight_version != codex_pricing.active.version:
+            # The worker began before the new prices arrived.
+            self.refresh_usage()
             return
         self._live_report = payload
         self._last_refresh_at = monotonic()
-        self._cycle_user_selected = False
-        self._reload_account_selector(current_key=payload.account.key)
-        self._show_selected_cycle()
+        if self._price_refresh:
+            self._price_refresh = False
+            self.reload_synced_usage()
+        else:
+            self._cycle_user_selected = False
+            self._reload_account_selector(current_key=payload.account.key)
+            self._show_selected_cycle()
         if self._on_report is not None:
             try:
                 self._on_report(payload)
@@ -734,7 +754,9 @@ class CodexUsageDialog(QDialog):
         self.current_account_label.setText(
             f"当前登录 · {report.account.label} · {_plan_label(report.account.plan_type)}"
         )
-        self._show_live_reset_availability(report)
+        self._show_credit_summary(
+            CodexCreditSummary.from_report(report), "当前账号", report.fetched_at.isoformat(), live=True,
+        )
         self._clear_quota_rows()
         for limit in report.rate_limits:
             self._add_limit_rows(limit)
@@ -816,24 +838,20 @@ class CodexUsageDialog(QDialog):
             local_files_skipped=local.files_skipped,
             local_weighted_credits=local.weighted_credits,
             local_weighted_complete=local.weighted_complete,
-            local_weight_version=CODEX_USAGE_WEIGHT_VERSION,
+            local_weight_version=local.weight_version,
             account_used_percent=(window.used_percent if window is not None else None),
         )
 
     def _show_snapshot(self, snapshot: CodexAccountSnapshot) -> None:
         self.claim_pending_button.setVisible(False)
         self.claim_pending_button.setEnabled(False)
-        self._set_reset_credit_status(
-            "historical",
-            "仅限当前账号",
-            "限额重置额度只能从当前登录账号的实时数据读取和使用。",
-        )
         self.current_account_label.setText(
             f"历史快照 · {snapshot.account_label} · {_plan_label(snapshot.plan_type)}"
         )
         self._clear_quota_rows()
         reset = _parse_snapshot_time(snapshot.resets_at)
         remote_quota = None
+        candidates = ()
         if reset is not None:
             local_updated = _parse_snapshot_time(snapshot.updated_at)
             candidates = self._device_history.load(
@@ -847,6 +865,7 @@ class CodexUsageDialog(QDialog):
                     local_updated is None or updated > local_updated
                 ) and (remote_quota is None or updated > _parse_snapshot_time(remote_quota.updated_at)):
                     remote_quota = candidate
+        self._show_saved_credits(candidates, snapshot)
         used_percent = remote_quota.account_used_percent if remote_quota else snapshot.used_percent
         if remote_quota is not None:
             self.current_account_label.setText(
@@ -887,7 +906,7 @@ class CodexUsageDialog(QDialog):
             _weighted_usage_label(
                 (
                     snapshot.local_weighted_credits
-                    if snapshot.local_weight_version == CODEX_USAGE_WEIGHT_VERSION
+                    if snapshot.local_weight_version == codex_pricing.active.version
                     else None
                 ),
                 snapshot.local_weighted_complete,
@@ -956,11 +975,7 @@ class CodexUsageDialog(QDialog):
         self.current_account_label.setText(f"局域网同步 · {label}")
         self._clear_quota_rows()
         reset = datetime.fromtimestamp(latest.window_resets_at, UTC)
-        self._set_reset_credit_status(
-            "historical",
-            "局域网账号",
-            "为避免远程消耗账号额度，限额重置只能在该账号当前登录的电脑上使用。",
-        )
+        self._show_saved_credits(devices)
         used_percent = latest.account_used_percent
         if used_percent is not None:
             self._add_window_row(
@@ -1367,45 +1382,83 @@ class CodexUsageDialog(QDialog):
         if self._on_connect_device is not None:
             self._on_connect_device()
 
-    def _show_live_reset_availability(self, report: CodexUsageReport) -> None:
-        availability = report.rate_limit_reset_credits
-        if availability is None:
+    def _show_saved_credits(
+        self,
+        devices: tuple[CodexDeviceUsageSnapshot, ...],
+        local: CodexAccountSnapshot | None = None,
+    ) -> None:
+        # Credits belong to the account. Never sum balances across devices or
+        # let an older client without these fields hide a dated observation.
+        observations = [
+            (item.updated_at, "局域网同步", item.credit_summary)
+            for item in devices if item.credit_summary is not None
+        ]
+        if local is not None and local.credit_summary is not None:
+            observations.append((local.updated_at, "历史快照", local.credit_summary))
+        if not observations:
             self._set_reset_credit_status(
-                "unknown",
-                "未提供",
-                "Codex 当前未返回限额重置额度；此功能可能尚未向该账号提供。",
+                "historical", "未同步" if devices else "无记录",
+                "请将登录该账号的电脑更新到新版并刷新用量。" if devices
+                else "该周期未记录重置卡和 Credits 余额。",
             )
             return
-        if availability.available_count <= 0:
-            self._set_reset_credit_status(
-                "empty",
-                "暂无可用",
-                "当前账号没有可用的限额重置次数。该额度由 Codex 账号服务发放。",
-            )
-            return
-        available_credit = next(
-            (item for item in availability.credits if item.status.casefold() == "available"),
-            None,
+        updated, source, summary = max(
+            observations, key=lambda row: (_parse_snapshot_time(row[0]) or datetime.min.replace(tzinfo=UTC)).timestamp(),
         )
-        credit_title = _reset_credit_title(
-            available_credit.title if available_credit is not None else None
-        )
-        expiry = ""
-        if available_credit is not None and available_credit.expires_at is not None:
-            expiry = f"，将于 {available_credit.expires_at.astimezone():%Y-%m-%d %H:%M} 到期"
+        self._show_credit_summary(summary, source, updated)
+
+    def _show_credit_summary(
+        self, summary: CodexCreditSummary, source: str, updated: str, *, live: bool = False,
+    ) -> None:
+        count = summary.reset_count
+        cards = "未提供" if count is None else f"{count:,} 张"
+        balance = "未提供"
+        if summary.unlimited:
+            balance = "不限量"
+        elif summary.balance is not None:
+            amount = Decimal(summary.balance)
+            balance = f"{amount:,.2f}".rstrip("0").rstrip(".")
+            if 0 < abs(amount) < Decimal("0.01"):
+                balance = format(amount, "f").rstrip("0")
+
+        if count is None:
+            state = "unknown"
+            detail = "Codex 未返回重置卡数量，可能尚未向该账号提供。"
+        elif count == 0:
+            state = "empty"
+            detail = "暂无可用重置卡。"
+        else:
+            state = "available"
+            dates = [
+                datetime.fromtimestamp(epoch, UTC).astimezone().strftime("%Y-%m-%d %H:%M")
+                for epoch in summary.reset_expiries
+            ]
+            missing = count - len(dates)
+            if missing:
+                dates.append(f"{missing} 张未提供到期时间")
+            detail = "到期时间  " + "   ·   ".join(dates)
+
         self._set_reset_credit_status(
-            "available",
-            f"可用 {availability.available_count} 次",
-            f"{credit_title}{expiry}。当前账号共有 {availability.available_count} 次可用额度；"
-            "可在 Codex 官方客户端中使用。",
+            state if live else "historical",
+            f"{source}\n{_format_snapshot_date(updated)}",
+            detail,
+            title=f"重置卡  {cards}     ·     Credits 余额  {balance}",
         )
+        tip = "仅展示记录时的余额和可用重置卡。请在登录该账号的 Codex 官方客户端使用重置卡。"
+        if summary.balance is not None and not summary.unlimited:
+            tip += f"\nCredits 原始余额  {summary.balance}"
+        self.reset_status_card.setToolTip(tip)
 
     def _set_reset_credit_status(
         self,
         state: str,
         badge: str,
         detail: str,
+        *,
+        title: str = "重置卡  —     ·     Credits 余额  —",
     ) -> None:
+        self.reset_status_card.setToolTip("")
+        self.reset_status_title_label.setText(title)
         palette = {
             "pending": ("#FBF7F2", "#E8DED5", "#4B4641", "#8F8680", "#F0E8E1"),
             "available": ("#F1F7F2", "#BDD3C1", "#3F6746", "#55765B", "#DDEBDF"),
@@ -1576,11 +1629,7 @@ class CodexModelDetailsDialog(QDialog):
         self.summary_label.setStyleSheet("color: #5F5650; font-size: 14px;")
         layout.addWidget(self.summary_label)
         footer = QHBoxLayout()
-        source = QLabel(
-            '<a href="https://developers.openai.com/api/docs/pricing">OpenAI API 价格表</a>'
-            " · 6.2 模型价格参考 2026-11-17；其他模型参考 2026-11-10",
-            self,
-        )
+        source = self.price_source = QLabel(self)
         source.setOpenExternalLinks(True)
         source.setStyleSheet("color: #5F5650; font-size: 14px;")
         footer.addWidget(source)
@@ -1591,6 +1640,10 @@ class CodexModelDetailsDialog(QDialog):
         layout.addLayout(footer)
 
     def set_devices(self, devices: tuple[_ModelDetailDevice, ...], *, weighted_available: bool) -> None:
+        self.price_source.setText(
+            '<a href="https://developers.openai.com/api/docs/pricing">OpenAI API 价格表</a>'
+            f" · 价格核对日期 {codex_pricing.active.reviewed}"
+        )
         self.model_tree.clear()
         total_weight = sum(float(item.estimate.value or 0) for item in devices) if weighted_available else 0.0
         known_total = 0.0
@@ -1775,16 +1828,6 @@ def _window_label(minutes: int | None) -> str:
     if minutes % 60 == 0:
         return f"{minutes // 60} 小时"
     return f"{minutes} 分钟"
-
-
-def _reset_credit_title(value: str | None) -> str:
-    normalized = str(value or "").strip()
-    labels = {
-        "full reset": "完全重置",
-        "rate-limit reset": "限额重置",
-        "rate limit reset": "限额重置",
-    }
-    return labels.get(normalized.casefold(), normalized or "限额重置")
 
 
 def _live_cycle_label(window: CodexRateWindow | None) -> str:

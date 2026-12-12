@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 import base64
 import binascii
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 import json
 import re
 from typing import Any
 
 from petnest.core.codex_usage import (
+    CodexCreditSummary,
     CodexDeviceUsageSnapshot,
     CodexModelUsage,
     CodexReasoningUsage,
@@ -242,6 +243,10 @@ class LanPacketCodec:
             "updated_at": _sync_epoch(int(updated.timestamp())),
             "usage": usage,
         }
+        if snapshot.credit_summary is not None:
+            summary = asdict(snapshot.credit_summary)
+            _sync_credit_summary(summary)
+            packet["credit_summary"] = summary
         # Pricing details are optional. Preserve the original sync packet
         # when many models would otherwise exceed the UDP size limit.
         for raw_model in reversed(usage["models"]):
@@ -249,6 +254,10 @@ class LanPacketCodec:
             if size <= MAX_PACKET_BYTES:
                 break
             raw_model.pop("api_pricing", None)
+        if "credit_summary" in packet and len(json.dumps(
+            packet, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")) > MAX_PACKET_BYTES:
+            packet.pop("credit_summary")
         return packet
 
     @classmethod
@@ -462,6 +471,7 @@ class LanPacketCodec:
             account_label=_optional_bounded_text(raw.get("account_label"), 100),
             plan_type=_optional_bounded_text(raw.get("plan_type"), 40),
             account_used_percent=_sync_percent(raw.get("account_used_percent")),
+            credit_summary=_sync_credit_summary(raw.get("credit_summary")),
             fast_uses=_sync_counter(usage.get("fast_uses", 0)),
             standard_uses=_sync_counter(usage.get("standard_uses", 0)),
             files_scanned=_sync_counter(usage.get("files_scanned", 0)),
@@ -639,6 +649,13 @@ def _port(value: object) -> int:
 
 def _valid_account_key(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{24}", value) is not None
+
+
+def _sync_credit_summary(raw: object) -> CodexCreditSummary | None:
+    try:
+        return CodexCreditSummary.parse(raw)
+    except ValueError as error:
+        raise LanProtocolError(str(error)) from error
 
 
 def _sync_epoch(value: object) -> int:

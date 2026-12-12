@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
-from petnest.core.app_update import AppUpdateError
+from petnest.core.app_update import AppUpdateError, verify_staged_update
 from petnest.core.windows_updater import wait_for_process_exit
 
 
@@ -28,6 +28,7 @@ class MacUpdaterArguments:
     wait_pid: int
     archive: Path
     target_app: Path
+    sha256: str | None = None
 
 
 def parse_macos_updater_args(argv: list[str]) -> MacUpdaterArguments:
@@ -37,7 +38,7 @@ def parse_macos_updater_args(argv: list[str]) -> MacUpdaterArguments:
     index = 0
     while index < len(argv):
         flag = argv[index]
-        if flag not in {"--wait-pid", "--archive", "--target-app"} or index + 1 >= len(argv):
+        if flag not in {"--wait-pid", "--archive", "--target-app", "--sha256"} or index + 1 >= len(argv):
             raise AppUpdateError("macOS updater 参数无效")
         if flag in values:
             raise AppUpdateError("macOS updater 参数重复")
@@ -53,7 +54,7 @@ def parse_macos_updater_args(argv: list[str]) -> MacUpdaterArguments:
     target_app = _absolute_path(values.get("--target-app"), "目标应用")
     if target_app.suffix.casefold() != ".app":
         raise AppUpdateError("updater 目标应用路径无效")
-    return MacUpdaterArguments(wait_pid, archive, target_app)
+    return MacUpdaterArguments(wait_pid, archive, target_app, values.get("--sha256"))
 
 
 def build_macos_updater_command(
@@ -173,14 +174,21 @@ def run_macos_update(arguments: MacUpdaterArguments) -> int:
 
     if sys.platform != "darwin":
         raise AppUpdateError("macOS updater 只能在 macOS 上运行")
-    if not arguments.archive.is_file():
-        raise AppUpdateError("macOS 更新包不存在")
-    if not arguments.target_app.is_dir():
-        raise AppUpdateError("当前 PetNest.app 不存在")
-    validate_macos_archive(arguments.archive)
     if not wait_for_process_exit(arguments.wait_pid):
         raise AppUpdateError("等待 PetNest 退出超时")
+    target = arguments.target_app
+    try:
+        if arguments.sha256 is not None:
+            verify_staged_update(arguments.archive, arguments.sha256)
+        validate_macos_archive(arguments.archive)
+        return _replace_bundle(arguments)
+    except (OSError, AppUpdateError):
+        if target.is_dir():
+            subprocess.run(["/usr/bin/open", "-n", str(target)], check=False, timeout=30)
+        raise
 
+
+def _replace_bundle(arguments: MacUpdaterArguments) -> int:
     target = arguments.target_app
     parent = target.parent
     staging = Path(tempfile.mkdtemp(prefix=".PetNest-update-", dir=parent))
@@ -206,15 +214,18 @@ def run_macos_update(arguments: MacUpdaterArguments) -> int:
         except Exception:
             backup.replace(target)
             raise
-        arguments.archive.unlink(missing_ok=True)
         try:
-            subprocess.Popen(["/usr/bin/open", "-n", str(target)], close_fds=True)
-        except OSError as error:
+            subprocess.run(["/usr/bin/open", "-n", str(target)], check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as error:
             failed = staging / "failed-PetNest.app"
             target.replace(failed)
             backup.replace(target)
             raise AppUpdateError("新版本已写入但无法重新启动，已恢复旧版本") from error
         shutil.rmtree(backup, ignore_errors=True)
+        try:
+            arguments.archive.unlink(missing_ok=True)
+        except OSError:
+            pass
         return 0
     except AppUpdateError:
         raise
