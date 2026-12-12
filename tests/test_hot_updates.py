@@ -287,3 +287,17 @@ def test_price_refresh_keeps_selected_peer_and_cycle(tmp_path, qtbot):
     qtbot.waitUntil(lambda: dialog._worker is None)
     assert dialog.account_selector.currentData() == peer.account_key
     assert dialog.cycle_selector.currentData() == selected
+
+
+def test_packager_includes_ssl_runtime_data_only_when_present(tmp_path, monkeypatch):
+    import runpy
+    import ssl
+
+    hook = Path("tools/pyinstaller_hooks/hook-ssl.py")
+    for script in ("build_macos.sh", "build_windows.bat"):
+        assert "--additional-hooks-dir tools/pyinstaller_hooks" in Path(script).read_text(encoding="utf-8")
+    monkeypatch.setattr(ssl, "__file__", str(tmp_path / "ssl.py"))
+    assert runpy.run_path(str(hook))["datas"] == []
+    bundle = tmp_path / "codex-rejected-cas.pem"
+    bundle.write_text("test data")
+    assert runpy.run_path(str(hook))["datas"] == [(str(bundle), ".")]

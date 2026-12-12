@@ -20,7 +20,7 @@ if [ -f "google-services.json" ]; then
   RESOURCE_DATA="$RESOURCE_DATA --add-data google-services.json:."
 fi
 pyinstaller --noconfirm --clean --onefile --console --name PetNestUpdater --paths src src/petnest_updater.py
-pyinstaller --noconfirm --clean --onedir --windowed --name PetNest \
+pyinstaller --noconfirm --clean --onedir --windowed --additional-hooks-dir tools/pyinstaller_hooks --name PetNest \
   --osx-bundle-identifier com.petnest.app \
   --hidden-import ServiceManagement --hidden-import Quartz --hidden-import CoreFoundation \
   --icon assets/icons/petnest-app.png \
