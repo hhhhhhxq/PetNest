@@ -1330,3 +1330,17 @@ def test_refresh_connections_is_noop_while_stopped(qtbot) -> None:
     service.refresh_connections()
 
     assert calls == []
+
+
+def test_version_change_refreshes_live_peer_without_changing_endpoint(qtbot):
+    service = LanInteractionService(device_id="local", display_name="本机", pet_name="猫", port=0)
+    changed = []
+    service.peer_changed.connect(changed.append)
+    packet = LanPacketCodec.hello_ack(device_id="peer", display_name="小林", pet_name="猫", port=18487)
+    address = QHostAddress("192.168.1.20")
+    for version in ("1.2.3", "1.2.3", "1.2.4"):
+        packet["client_version"] = version
+        service._handle_datagram(LanPacketCodec.encode(packet), address, 18487)
+    del packet["client_version"]
+    service._handle_datagram(LanPacketCodec.encode(packet), address, 18487)
+    assert [peer.client_version for peer in changed] == ["1.2.3", "1.2.4", None]

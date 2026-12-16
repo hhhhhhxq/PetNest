@@ -484,7 +484,7 @@ class LanInteractionDialog(QDialog):
         nearby_layout.addWidget(self.manual_ip_button)
         self.lan_enabled_input = QCheckBox("允许附近设备发现我", nearby_page)
         self.lan_enabled_input.setChecked(self._settings.lan_interaction_enabled)
-        self.lan_enabled_input.setToolTip("只在局域网内广播昵称和宠物名称，不上传图片或动效文件")
+        self.lan_enabled_input.setToolTip("在局域网内广播昵称、宠物名称和客户端版本，不上传图片或动效文件")
         nearby_layout.addWidget(self.lan_enabled_input)
         self.group_chat_notifications_input = QCheckBox("群聊消息显示宠物气泡", nearby_page)
         self.group_chat_notifications_input.setChecked(
@@ -768,7 +768,10 @@ class LanInteractionDialog(QDialog):
                 self.peer_list,
             )
             item.setData(Qt.ItemDataRole.UserRole, peer.device_id)
-            item.setToolTip(peer.ip_address or "局域网设备")
+            version = f"v{peer.client_version}" if peer.client_version else "未提供"
+            if not peer.online:
+                version = "离线"
+            item.setToolTip(f"{peer.ip_address or '局域网设备'}\n客户端版本：{version}")
 
     def _populate_remote_peers(self) -> None:
         self.remote_peer_list.clear()

@@ -555,3 +555,14 @@ def test_remote_pair_dialog_normalizes_display_separators(qtbot) -> None:
     dialog.code_input.setText(" 2345-6789-ab ")
 
     assert dialog.pair_code() == "23456789AB"
+
+
+def test_peer_tooltip_shows_ip_then_live_client_version(qtbot):
+    peer = LanPeer("peer", "小林", ip_address="192.168.1.20", client_version="1.2.3")
+    dialog = LanInteractionDialog(settings=Settings(device_id="local"), peers=[peer])
+    qtbot.addWidget(dialog)
+    assert dialog.peer_list.item(2).toolTip() == "192.168.1.20\n客户端版本：v1.2.3"
+    dialog.update_peer(LanPeer("peer", "小林", ip_address="192.168.1.20"))
+    assert dialog.peer_list.item(2).toolTip() == "192.168.1.20\n客户端版本：未提供"
+    dialog.update_peer(LanPeer("peer", "小林", ip_address="192.168.1.20", saved=True, online=False))
+    assert dialog.peer_list.item(2).toolTip() == "192.168.1.20\n客户端版本：离线"

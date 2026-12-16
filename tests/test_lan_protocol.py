@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from petnest import __version__
 from petnest.core.lan_interaction import LanPacketCodec, LanProtocolError
 from petnest.models.lan_interaction import (
     ChatScope,
@@ -27,6 +28,7 @@ def test_hello_packet_contains_identity_but_no_resource_path() -> None:
     assert packet == {
         "version": 1,
         "kind": "hello",
+        "client_version": __version__,
         "device_id": "local-1",
         "display_name": "小平安",
         "pet_name": "平安",
@@ -211,3 +213,21 @@ def test_protocol_rejects_malformed_json_and_path_like_effect_id() -> None:
 
     with pytest.raises(ValueError, match="动效编号"):
         InteractionDraft.effect("me", "C:\\secret")
+
+
+@pytest.mark.parametrize("build", [LanPacketCodec.hello, LanPacketCodec.hello_ack])
+def test_presence_shares_client_version_independently_of_protocol(build):
+    packet = build(device_id="peer", display_name="小林", pet_name="猫", port=18487)
+    assert packet["version"] == 1
+    assert LanPacketCodec.decode_presence(LanPacketCodec.encode(packet))["client_version"] == __version__
+    del packet["client_version"]
+    assert LanPacketCodec.decode_presence(LanPacketCodec.encode(packet))["client_version"] is None
+
+
+@pytest.mark.parametrize("value", [1, "", "1.2.3\n另一行", "<b>1.2.3</b>", "1.2." + "3" * 50])
+def test_bad_version_is_ignored_without_losing_peer(value):
+    packet = LanPacketCodec.hello(device_id="peer", display_name="小林", pet_name="猫", port=18487)
+    packet["client_version"] = value
+    decoded = LanPacketCodec.decode_presence(LanPacketCodec.encode(packet))
+    assert decoded["device_id"] == "peer"
+    assert decoded["client_version"] is None

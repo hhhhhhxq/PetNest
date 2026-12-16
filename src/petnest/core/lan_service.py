@@ -1210,6 +1210,7 @@ class LanInteractionService(QObject):
             self._interaction_times.pop(duplicate_id, None)
             self._usage_sync_times.pop(duplicate_id, None)
             self.peer_removed.emit(duplicate_id)
+        version = presence.get("client_version")
         peer = LanPeer(
             device_id=device_id,
             display_name=str(presence["display_name"]),
@@ -1221,6 +1222,7 @@ class LanInteractionService(QObject):
             connection_state="online",
             alert_group_supported=bool(presence["alert_group_supported"]),
             alert_group_joined=bool(presence["alert_group_joined"]),
+            client_version=version if isinstance(version, str) else None,
         )
         previous = self._peers.get(device_id)
         self._peers[device_id] = peer

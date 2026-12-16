@@ -11,6 +11,7 @@ import json
 import re
 from typing import Any
 
+from petnest import __version__
 from petnest.core.codex_usage import (
     CodexCreditSummary,
     CodexDeviceUsageSnapshot,
@@ -42,6 +43,7 @@ MAX_PRESENCE_EXTENSIONS = 16
 MAX_PRESENCE_EXTENSION_LENGTH = 64
 _EXTENSION_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _PROBE_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_CLIENT_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?")
 
 
 class LanProtocolError(ValueError):
@@ -88,6 +90,7 @@ class LanPacketCodec:
         packet: dict[str, Any] = {
             "version": LAN_PROTOCOL_VERSION,
             "kind": "hello",
+            "client_version": __version__,
             "device_id": _identity(device_id, "设备 ID"),
             "display_name": _bounded_text(display_name, "显示名称", MAX_DISPLAY_NAME_LENGTH),
             "pet_name": _bounded_text(pet_name, "宠物名称", MAX_PET_NAME_LENGTH),
@@ -332,8 +335,14 @@ class LanPacketCodec:
         alert_group_joined = raw.get("alert_group_joined", False)
         if not isinstance(alert_group_joined, bool):
             raise LanProtocolError("预警组加入状态无效")
+        # Version is optional display metadata. Keep legacy peers discoverable.
+        client_version = raw.get("client_version")
+        if (not isinstance(client_version, str) or len(client_version) > 48
+                or not _CLIENT_VERSION_RE.fullmatch(client_version)):
+            client_version = None
         return {
             "kind": raw["kind"],
+            "client_version": client_version,
             "device_id": device_id,
             "display_name": display_name,
             "pet_name": pet_name,

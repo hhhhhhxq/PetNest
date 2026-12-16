@@ -53,6 +53,7 @@ class LanPeer:
     connection_state: str = "online"
     alert_group_supported: bool = False
     alert_group_joined: bool = False
+    client_version: str | None = None
 
     @property
     def subtitle(self) -> str:
