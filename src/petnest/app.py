@@ -46,6 +46,7 @@ from petnest.core.codex_usage import (
     codex_device_usage_path,
 )
 from petnest.core.codex_usage_sync import CodexUsageSyncCoordinator
+from petnest.core.credit_tracking import CreditTracker
 from petnest.core.codex_link import (
     CodexHookManager,
     CodexHookStatus,
@@ -525,14 +526,18 @@ class PetNest:
             ),
             parent=self.window,
         )
+        self.credit_tracker = CreditTracker(self._codex_usage_history_path.with_name("codex-credits.sqlite3"))
         self.codex_usage_sync = CodexUsageSyncCoordinator(
             self.lan_service,
             CodexDeviceUsageStore(codex_device_usage_path(self._codex_usage_history_path)),
             device_label=lambda: display_name_for(self.settings),
             client_factory=self._codex_client_factory,
+            credit_tracker=self.credit_tracker,
+            tracking_enabled=lambda: self.settings.codex_usage_unlocked,
             parent=self.window,
         )
         self.codex_usage_sync.snapshots_changed.connect(self._codex_sync_snapshots_changed)
+        self.codex_usage_sync.credits_changed.connect(self._credit_usage_changed)
         self.remote_interaction_service = FirebaseRemoteInteractionService(
             display_name=display_name_for(self.settings),
             pet_name=self.package.name,
@@ -1181,6 +1186,7 @@ class PetNest:
             device_label=display_name_for(self.settings),
             on_connect_device=self.show_lan_interaction_dialog,
             on_report=self.codex_usage_sync.sync_report,
+            credit_tracker=self.credit_tracker,
             client_factory=self._codex_client_factory,
         )
         self._codex_usage_dialog = dialog
@@ -1202,6 +1208,10 @@ class PetNest:
     def _clear_codex_usage_dialog(self, dialog: CodexUsageDialog) -> None:
         if self._codex_usage_dialog is dialog:
             self._codex_usage_dialog = None
+
+    def _credit_usage_changed(self) -> None:
+        if self._codex_usage_dialog is not None and self._codex_usage_dialog.isVisible():
+            self._codex_usage_dialog.refresh_credit_usage()
 
     def _codex_sync_snapshots_changed(self, account_key: str) -> None:
         if self._codex_usage_dialog is not None:

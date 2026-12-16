@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from queue import Empty, Queue
+import sqlite3
 from threading import Thread
 from time import monotonic
 from typing import Callable
@@ -59,6 +60,8 @@ from petnest.core.codex_usage import (
     estimate_codex_api_reference,
     is_codex_unstarted_device_cycle,
 )
+from petnest.core.credit_tracking import CreditTracker
+from petnest.ui.credit_usage_dialog import CreditUsageDialog, summary_text
 from petnest.ui.theme import dialog_stylesheet
 
 
@@ -94,6 +97,7 @@ class CodexUsageDialog(QDialog):
         device_label: str = "",
         on_connect_device: Callable[[], object] | None = None,
         on_report: ReportCallback | None = None,
+        credit_tracker: CreditTracker | None = None,
     ) -> None:
         super().__init__(
             parent,
@@ -112,6 +116,9 @@ class CodexUsageDialog(QDialog):
         self._device_label = str(device_label).strip() or "当前电脑"
         self._on_connect_device = on_connect_device
         self._on_report = on_report
+        self._credit_tracker = credit_tracker or CreditTracker(history_path.with_suffix(".credits.sqlite3"))
+        self._credit_cycle: tuple[str, int, str] | None = None
+        self._credit_dialog: CreditUsageDialog | None = None
         self._results: Queue[tuple[str, object, str]] = Queue()
         self._worker: Thread | None = None
         self._price_refresh = False
@@ -227,12 +234,20 @@ class CodexUsageDialog(QDialog):
         self.reset_status_detail_label.setTextFormat(Qt.TextFormat.PlainText)
         reset_status_copy.addWidget(self.reset_status_title_label)
         reset_status_copy.addWidget(self.reset_status_detail_label)
+        self.credit_spend_label = QLabel()
+        self.credit_spend_label.setWordWrap(True)
+        self.credit_spend_label.setStyleSheet("color: #514840; font-weight: 600;")
+        reset_status_copy.addWidget(self.credit_spend_label)
         reset_status_layout.addLayout(reset_status_copy, 1)
         self.reset_status_badge = QLabel("等待刷新", self.reset_status_card)
         self.reset_status_badge.setAlignment(
             Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter
         )
         reset_status_layout.addWidget(self.reset_status_badge)
+        self.credit_usage_button = QPushButton("个人用量…")
+        self.credit_usage_button.setEnabled(False)
+        self.credit_usage_button.clicked.connect(self._show_credit_usage)
+        reset_status_layout.addWidget(self.credit_usage_button)
         self._set_reset_credit_status(
             "pending",
             "等待刷新",
@@ -745,6 +760,7 @@ class CodexUsageDialog(QDialog):
             if devices:
                 self._show_remote_cycle(devices)
                 return
+        self._set_credit_cycle("", None, "")
         self._model_detail_devices = ()
         self.model_details_button.setEnabled(False)
         if self._model_details_dialog is not None:
@@ -825,6 +841,7 @@ class CodexUsageDialog(QDialog):
             )
         window = report.primary_limit.primary
         reset_epoch = int(window.resets_at.timestamp()) if window is not None and window.resets_at else None
+        self._set_credit_cycle(report.account.key, reset_epoch, report.account.label)
         self._show_synced_devices(
             account_key=report.account.key,
             reset_epoch=reset_epoch,
@@ -865,6 +882,7 @@ class CodexUsageDialog(QDialog):
                     local_updated is None or updated > local_updated
                 ) and (remote_quota is None or updated > _parse_snapshot_time(remote_quota.updated_at)):
                     remote_quota = candidate
+        self._set_credit_cycle(snapshot.account_key, int(reset.timestamp()) if reset else None, snapshot.account_label)
         self._show_saved_credits(candidates, snapshot)
         used_percent = remote_quota.account_used_percent if remote_quota else snapshot.used_percent
         if remote_quota is not None:
@@ -975,6 +993,7 @@ class CodexUsageDialog(QDialog):
         self.current_account_label.setText(f"局域网同步 · {label}")
         self._clear_quota_rows()
         reset = datetime.fromtimestamp(latest.window_resets_at, UTC)
+        self._set_credit_cycle(latest.account_key, latest.window_resets_at, label)
         self._show_saved_credits(devices)
         used_percent = latest.account_used_percent
         if used_percent is not None:
@@ -1382,6 +1401,40 @@ class CodexUsageDialog(QDialog):
         if self._on_connect_device is not None:
             self._on_connect_device()
 
+    def _set_credit_cycle(self, account: str, reset: int | None, label: str) -> None:
+        self._credit_cycle = (account, reset, label) if reset else None
+        self.refresh_credit_usage()
+
+    def refresh_credit_usage(self) -> None:
+        self.credit_usage_button.setEnabled(False)
+        if self._credit_cycle is None:
+            self.credit_spend_label.clear()
+            if self._credit_dialog:
+                self._credit_dialog.hide()
+            return
+        account, reset, label = self._credit_cycle
+        try:
+            usage = self._credit_tracker.usage(account, reset)
+        except (sqlite3.Error, OSError, ValueError):
+            self.credit_spend_label.setText("Credits 记录暂时无法读取")
+            if self._credit_dialog:
+                self._credit_dialog.hide()
+            return
+        self.credit_spend_label.setText(summary_text(usage))
+        self.credit_usage_button.setEnabled(True)
+        if self._credit_dialog:
+            self._credit_dialog.display(account, label, usage)
+
+    def _show_credit_usage(self) -> None:
+        if self._credit_dialog is None:
+            self._credit_dialog = CreditUsageDialog(self._credit_tracker, self)
+            self._credit_dialog.owners_changed.connect(self.refresh_credit_usage)
+        self.refresh_credit_usage()
+        if self.credit_usage_button.isEnabled():
+            self._credit_dialog.show()
+            self._credit_dialog.raise_()
+            self._credit_dialog.activateWindow()
+
     def _show_saved_credits(
         self,
         devices: tuple[CodexDeviceUsageSnapshot, ...],
@@ -1551,6 +1604,7 @@ class CodexUsageDialog(QDialog):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt override
         super().showEvent(event)
+        self.refresh_credit_usage()
         # Closing only hides this reusable window; a pending query stays alive.
         if self._worker is not None:
             self._poll_timer.start()

@@ -1,0 +1,53 @@
+name: macOS installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            arch: x64
+          - runner: macos-15
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.arch }}
+          cache: pip
+      - name: Install build dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.txt
+      - name: Verify usage tracking and update behavior
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          .venv/bin/python -m pytest -q tests/test_credit_tracking.py tests/test_codex_usage*.py \
+            tests/test_macos_updater.py tests/test_macos_build_script.py tests/test_hot_updates.py
+      - name: Build and verify application archive
+        run: |
+          sh build_macos.sh
+          test -f dist/release/PetNest-macOS-${{ matrix.arch }}-*.zip
+          ditto -x -k dist/release/PetNest-macOS-*.zip "$RUNNER_TEMP/verify"
+          codesign --verify --deep --strict "$RUNNER_TEMP/verify/PetNest.app"
+          test -x "$RUNNER_TEMP/verify/PetNest.app/Contents/MacOS/PetNestUpdater"
+          test -f "$RUNNER_TEMP/verify/PetNest.app/Contents/Resources/petnest/core/codex-pricing.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-installer
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 14

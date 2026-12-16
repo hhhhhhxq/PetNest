@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import sqlite3
 from queue import Empty, Queue
 from threading import Thread
 from time import monotonic
@@ -18,6 +19,7 @@ from petnest.core.codex_usage import (
     CodexUsageClient,
     CodexUsageReport,
 )
+from petnest.core.credit_tracking import CreditTracker
 from petnest.core.lan_interaction import ReceivedCodexUsageSync
 from petnest.core.lan_service import LanInteractionService
 from petnest.models.lan_interaction import LanPeer
@@ -38,6 +40,7 @@ class CodexUsageSyncCoordinator(QObject):
 
     status_changed = Signal(str)
     snapshots_changed = Signal(str)
+    credits_changed = Signal()
 
     def __init__(
         self,
@@ -47,11 +50,15 @@ class CodexUsageSyncCoordinator(QObject):
         device_label: DeviceLabelFactory,
         client_factory: ClientFactory = CodexUsageClient,
         auto_sync_discovered: bool | None = None,
+        credit_tracker: CreditTracker | None = None,
+        tracking_enabled: Callable[[], bool] = lambda: True,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
         self.service = service
         self.store = store
+        self.credit_tracker = credit_tracker
+        self._tracking_enabled = tracking_enabled
         self._device_label = device_label
         self._client_factory = client_factory
         if auto_sync_discovered is None:
@@ -95,7 +102,8 @@ class CodexUsageSyncCoordinator(QObject):
             for peer_id in self._trusted_peer_ids
             if any(peer.device_id == peer_id for peer in self.service.peers())
         )
-        self._start_fetch("initiate" if peer_ids else "observe", peer_ids)
+        track = self.credit_tracker is not None and self._tracking_enabled()
+        self._start_fetch("initiate" if peer_ids or track else "observe", peer_ids)
 
     def sync_report(self, report: CodexUsageReport) -> None:
         """Reuse a report already fetched by the usage dialog."""
@@ -104,7 +112,7 @@ class CodexUsageSyncCoordinator(QObject):
             for peer_id in self._trusted_peer_ids
             if any(peer.device_id == peer_id for peer in self.service.peers())
         )
-        if peer_ids:
+        if peer_ids or (self.credit_tracker is not None and self._tracking_enabled()):
             self._send_report(report, peer_ids)
 
     def _lan_peer_connected(self, peer: LanPeer) -> None:
@@ -134,12 +142,23 @@ class CodexUsageSyncCoordinator(QObject):
             return
         self._save_incoming_snapshot(snapshot)
 
+    def _record_credits(self, snapshot: CodexDeviceUsageSnapshot) -> None:
+        if self.credit_tracker is None or not self._tracking_enabled():
+            return
+        try:
+            self.credit_tracker.record(snapshot)
+        except (OSError, sqlite3.Error, ValueError, OverflowError) as error:
+            self.status_changed.emit(f"无法记录 Credits 用量：{error}")
+            return
+        self.credits_changed.emit()
+
     def _save_incoming_snapshot(self, snapshot: CodexDeviceUsageSnapshot) -> None:
         try:
             self.store.save(snapshot)
         except (OSError, ValueError) as error:
             self.status_changed.emit(f"无法保存 Codex 同步结果：{error}")
             return
+        self._record_credits(snapshot)
         self.snapshots_changed.emit(snapshot.account_key)
         self.status_changed.emit(f"已与 {snapshot.device_label} 同步 Codex 用量")
 
@@ -206,6 +225,7 @@ class CodexUsageSyncCoordinator(QObject):
         except ValueError as error:
             self.status_changed.emit(f"Codex 用量同步失败：{error}")
             return
+        self._record_credits(snapshot)
         for peer_id in peer_ids:
             request_id = uuid.uuid4().hex
             self._pending[request_id] = _PendingRequest(
@@ -234,6 +254,7 @@ class CodexUsageSyncCoordinator(QObject):
         except (OSError, ValueError) as error:
             self.status_changed.emit(f"Codex 用量同步失败：{error}")
             return
+        self._record_credits(local)
         self._trusted_peer_ids.add(incoming.device_id)
         if not self._periodic_timer.isActive():
             self._periodic_timer.start()
