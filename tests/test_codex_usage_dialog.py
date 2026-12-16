@@ -1344,3 +1344,32 @@ def test_dialog_moves_expired_tokens_into_a_selectable_cycle_history(qtbot: pyte
     assert "往期" in dialog.cycle_selector.currentText()
     assert "已归档" in dialog.cycle_selector.currentText()
     assert dialog.local_total_label.text() == "Token  250"
+
+
+def test_expiry_reference_survives_partial_read_without_changing_balance(tmp_path, qtbot):
+    report = _report(tmp_path)
+    path = tmp_path / "history.json"
+    device = CodexDeviceUsageSnapshot.from_report(report, device_id="other", device_label="Office")
+    peer = replace(device, credit_summary=replace(device.credit_summary, balance="123"))
+    store = CodexDeviceUsageStore(codex_device_usage_path(path))
+    store.save(peer)
+    incomplete = replace(
+        report, rate_limit_reset_credits=CodexRateLimitResetAvailability(1),
+        primary_limit=replace(report.primary_limit, credit_balance="42"),
+    )
+    dialog = CodexUsageDialog(path, auto_refresh=False, device_id="here")
+    qtbot.addWidget(dialog)
+    dialog._show_report(incomplete)
+    detail = dialog.reset_status_detail_label.text()
+    assert report.rate_limit_reset_credits.credits[0].expires_at.astimezone().strftime("%Y-%m-%d %H:%M") in detail
+    assert "参考局域网同步" in detail
+    assert "余额  42" in dialog.reset_status_title_label.text()
+    assert CodexCreditSummary.from_report(incomplete).reset_expiries == ()
+    dialog._show_report(replace(incomplete, account=replace(report.account, key="b" * 24)))
+    assert "暂未查到" in dialog.reset_status_detail_label.text()
+    dialog._show_report(replace(incomplete, fetched_at=report.fetched_at + timedelta(hours=2)))
+    assert "暂未查到" in dialog.reset_status_detail_label.text()
+    dialog._show_report(replace(incomplete, rate_limit_reset_credits=CodexRateLimitResetAvailability(2)))
+    assert "暂未查到" in dialog.reset_status_detail_label.text()
+    dialog._show_report(report)
+    assert "参考" not in dialog.reset_status_detail_label.text()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
@@ -770,8 +771,21 @@ class CodexUsageDialog(QDialog):
         self.current_account_label.setText(
             f"当前登录 · {report.account.label} · {_plan_label(report.account.plan_type)}"
         )
+        summary = CodexCreditSummary.from_report(report)
+        window = report.primary_limit.primary
+        reset_epoch = int(window.resets_at.timestamp()) if window and window.resets_at else None
+        references = []
+        if reset_epoch and (summary.reset_count or 0) > len(summary.reset_expiries):
+            references = [
+                (peer.updated_at, "局域网同步", peer.credit_summary)
+                for peer in self._device_history.load(
+                    account_key=report.account.key, window_resets_at=reset_epoch,
+                    exclude_device_id=self._device_id or None,
+                )
+                if peer.credit_summary is not None
+            ]
         self._show_credit_summary(
-            CodexCreditSummary.from_report(report), "当前账号", report.fetched_at.isoformat(), live=True,
+            summary, "当前账号", report.fetched_at.isoformat(), live=True, references=references,
         )
         self._clear_quota_rows()
         for limit in report.rate_limits:
@@ -839,8 +853,6 @@ class CodexUsageDialog(QDialog):
                 f"本机记录期间，账号整体已用额度 +{_percent(change)} 个百分点"
                 "（非单机归因）"
             )
-        window = report.primary_limit.primary
-        reset_epoch = int(window.resets_at.timestamp()) if window is not None and window.resets_at else None
         self._set_credit_cycle(report.account.key, reset_epoch, report.account.label)
         self._show_synced_devices(
             account_key=report.account.key,
@@ -1458,10 +1470,11 @@ class CodexUsageDialog(QDialog):
         updated, source, summary = max(
             observations, key=lambda row: (_parse_snapshot_time(row[0]) or datetime.min.replace(tzinfo=UTC)).timestamp(),
         )
-        self._show_credit_summary(summary, source, updated)
+        self._show_credit_summary(summary, source, updated, references=observations)
 
     def _show_credit_summary(
         self, summary: CodexCreditSummary, source: str, updated: str, *, live: bool = False,
+        references: list[tuple[str, str, CodexCreditSummary]] | None = None,
     ) -> None:
         count = summary.reset_count
         cards = "未提供" if count is None else f"{count:,} 张"
@@ -1482,14 +1495,35 @@ class CodexUsageDialog(QDialog):
             detail = "暂无可用重置卡。"
         else:
             state = "available"
+            expiries = summary.reset_expiries
+            note = ""
+            if len(expiries) < count and references:
+                # The snapshots contain no card IDs. Show corroborating dates
+                # only as a labelled reference, never as a new primary reading.
+                stamp = _parse_snapshot_time(updated)
+                latest = None
+                for when, origin, other in references:
+                    seen = _parse_snapshot_time(when)
+                    if (not stamp or not seen or other.reset_count != count
+                            or len(other.reset_expiries) != count
+                            or abs(seen.timestamp() - stamp.timestamp()) > 3600
+                            or min(other.reset_expiries) <= max(seen.timestamp(), stamp.timestamp())
+                            or not Counter(summary.reset_expiries) <= Counter(other.reset_expiries)):
+                        continue
+                    if latest is None or seen.timestamp() > latest:
+                        latest = seen.timestamp()
+                        expiries = other.reset_expiries
+                        note = f"（参考{origin} {seen.astimezone():%H:%M}）"
             dates = [
                 datetime.fromtimestamp(epoch, UTC).astimezone().strftime("%Y-%m-%d %H:%M")
-                for epoch in summary.reset_expiries
+                for epoch in expiries
             ]
-            missing = count - len(dates)
-            if missing:
-                dates.append(f"{missing} 张未提供到期时间")
-            detail = "到期时间  " + "   ·   ".join(dates)
+            if not dates:
+                detail = "重置卡到期时间暂未查到，下次刷新时会重新查询。"
+            else:
+                if count > len(dates):
+                    dates.append(f"{count - len(dates)} 张未提供到期时间")
+                detail = "到期时间  " + "   ·   ".join(dates) + note
 
         self._set_reset_credit_status(
             state if live else "historical",

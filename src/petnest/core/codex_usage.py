@@ -96,6 +96,15 @@ class CodexRateLimitResetAvailability:
     available_count: int
     credits: tuple[CodexRateLimitResetCredit, ...] = ()
 
+    @property
+    def expiry_epochs(self) -> tuple[int, ...]:
+        dates = sorted(
+            int(item.expires_at.timestamp()) for item in self.credits
+            if item.status.casefold() == "available" and item.expires_at is not None
+            and 0 < item.expires_at.timestamp() <= 4_102_444_800
+        )
+        return tuple(dates[:self.available_count])
+
 
 @dataclass(frozen=True, slots=True)
 class CodexTokenUsage:
@@ -230,17 +239,10 @@ class CodexCreditSummary:
     @classmethod
     def from_report(cls, report: CodexUsageReport) -> "CodexCreditSummary":
         availability = report.rate_limit_reset_credits
-        expiries = ()
-        if availability is not None:
-            expiries = tuple(sorted(
-                int(item.expires_at.timestamp()) for item in availability.credits
-                if item.status.casefold() == "available" and item.expires_at is not None
-                and 0 < item.expires_at.timestamp() <= 4_102_444_800
-            )[:availability.available_count])
         limit = report.primary_limit
         return cls(
             reset_count=availability.available_count if availability is not None else None,
-            reset_expiries=expiries,
+            reset_expiries=availability.expiry_epochs if availability is not None else (),
             balance=_credit_balance(limit.credit_balance),
             unlimited=limit.unlimited_credits,
         )
@@ -626,6 +628,25 @@ class CodexUsageClient:
             if self._observation_store is not None:
                 self._observation_store.observe(None, fetched_at)
             raise
+        availability = _parse_rate_limit_reset_availability(responses[3])
+        if availability and len(availability.expiry_epochs) < availability.available_count:
+            # The count can arrive without all card rows. Retry just the read-only
+            # account/limit calls once. Keep the original report on any failure.
+            try:
+                retry = self._transport(
+                    executable, [item for item in requests if item.get("id") != 4],
+                    frozenset({1, 2, 3}), min(6.0, self.timeout),
+                )
+                fresh = _parse_rate_limit_reset_availability(retry[3])
+                if (
+                    fresh and fresh.available_count == availability.available_count
+                    and len(fresh.expiry_epochs) > len(availability.expiry_epochs)
+                    and _parse_account(retry[2], retry[3]).key == account.key
+                    and retry[3].get("accountId") == responses[3].get("accountId")
+                ):
+                    availability = fresh
+            except (CodexUsageError, OSError, KeyError, ValueError, TypeError):
+                pass
         limits = _parse_rate_limits(responses[3])
         primary = next((item for item in limits if item.limit_id == "codex"), limits[0])
         summary, daily = _parse_account_tokens(responses[4])
@@ -665,7 +686,7 @@ class CodexUsageClient:
             local_usage=local,
             fetched_at=fetched_at,
             codex_home=codex_home,
-            rate_limit_reset_credits=_parse_rate_limit_reset_availability(responses[3]),
+            rate_limit_reset_credits=availability,
             account_tokens_warning=responses[4].get("_usage_warning"),
         )
 

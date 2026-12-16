@@ -1721,3 +1721,31 @@ def test_history_keeps_each_quota_cycle_and_finalizes_the_expired_local_total(tm
     assert cycles[1].local_tokens == 111
     assert cycles[1].finalized
     assert store.load() == (cycles[0],)
+
+
+@pytest.mark.parametrize("outcome", ["complete", "other_account", "other_workspace", "changed_count", "failure"])
+def test_missing_reset_card_expiry_retries_once_for_same_account(tmp_path, outcome):
+    original, _ = _responses(tmp_path)
+    original[3]["accountId"] = "workspace-1"
+    original[3]["rateLimitResetCredits"]["credits"] = []
+    calls = []
+
+    def transport(executable, messages, expected, timeout):
+        calls.append(expected)
+        if len(calls) == 1:
+            return original
+        assert all(m.get("method") != "account/usage/read" for m in messages)
+        assert timeout <= 6
+        if outcome == "failure":
+            raise CodexUsageError("offline")
+        response, _ = _responses(tmp_path, email="other@example.com" if outcome == "other_account" else "person@example.com")
+        response[3]["accountId"] = "workspace-2" if outcome == "other_workspace" else "workspace-1"
+        if outcome == "changed_count":
+            response[3]["rateLimitResetCredits"]["availableCount"] = 2
+        return response
+
+    report = CodexUsageClient(Path("/fake/codex"), transport=transport).fetch_report()
+    assert calls == [{1, 2, 3, 4}, {1, 2, 3}]
+    summary = codex_usage_module.CodexCreditSummary.from_report(report)
+    assert summary.reset_count == 1
+    assert len(summary.reset_expiries) == (1 if outcome == "complete" else 0)
