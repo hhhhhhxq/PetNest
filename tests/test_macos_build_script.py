@@ -29,3 +29,20 @@ def test_macos_build_includes_google_services_when_present() -> None:
     assert "app-update-macos-arm64.json" in contents
     assert "app-update-macos.json" in contents
     assert "codex-pricing.json:petnest/core" in contents
+
+
+def test_packaged_mac_uses_system_certificates_without_overwriting_user_settings(monkeypatch) -> None:
+    import os
+    import runpy
+
+    hook = "tools/pyinstaller_hooks/macos_system_ca.py"
+    assert f"--runtime-hook {hook}" in Path("build_macos.sh").read_text(encoding="utf-8")
+    monkeypatch.setattr(os, "environ", dict(os.environ))
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    isfile = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda path: path == "/etc/ssl/cert.pem" or isfile(path))
+    runpy.run_path(hook)
+    assert os.environ["SSL_CERT_FILE"] == "/etc/ssl/cert.pem"
+    monkeypatch.setenv("SSL_CERT_FILE", "/custom/ca.pem")
+    runpy.run_path(hook)
+    assert os.environ["SSL_CERT_FILE"] == "/custom/ca.pem"

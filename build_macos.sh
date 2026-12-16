@@ -21,7 +21,7 @@ if [ -f "google-services.json" ]; then
 fi
 pyinstaller --noconfirm --clean --onefile --console --name PetNestUpdater --paths src src/petnest_updater.py
 pyinstaller --noconfirm --clean --onedir --windowed --additional-hooks-dir tools/pyinstaller_hooks --name PetNest \
-  --osx-bundle-identifier com.petnest.app \
+  --runtime-hook tools/pyinstaller_hooks/macos_system_ca.py --osx-bundle-identifier com.petnest.app \
   --hidden-import ServiceManagement --hidden-import Quartz --hidden-import CoreFoundation \
   --icon assets/icons/petnest-app.png \
   --paths src $RESOURCE_DATA src/petnest_launcher.py
