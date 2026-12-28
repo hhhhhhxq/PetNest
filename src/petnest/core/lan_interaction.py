@@ -184,52 +184,7 @@ class LanPacketCodec:
         duration = snapshot.window_duration_minutes
         if duration is not None and (not isinstance(duration, int) or not 0 < duration <= 525_600):
             raise LanProtocolError("Codex 额度窗口无效")
-        usage = {
-            "input_tokens": _sync_counter(snapshot.input_tokens),
-            "cached_input_tokens": _sync_counter(snapshot.cached_input_tokens),
-            "cache_write_input_tokens": _sync_counter(snapshot.cache_write_input_tokens),
-            "output_tokens": _sync_counter(snapshot.output_tokens),
-            "reasoning_output_tokens": _sync_counter(snapshot.reasoning_output_tokens),
-            "total_tokens": _sync_counter(snapshot.total_tokens),
-            "requests": _sync_counter(snapshot.requests),
-            "fast_uses": _sync_counter(snapshot.fast_uses),
-            "standard_uses": _sync_counter(snapshot.standard_uses),
-            "files_scanned": _sync_counter(snapshot.files_scanned),
-            "files_skipped": _sync_counter(snapshot.files_skipped),
-            "scan_status": _sync_scan_status(snapshot.scan_status),
-            "weighted_credits": _sync_nonnegative_number(snapshot.weighted_credits),
-            "weighted_complete": snapshot.weighted_complete,
-            "weight_version": _sync_weight_version(snapshot.weight_version),
-            "pending_tokens": _sync_counter(snapshot.pending_tokens),
-            "anomaly_tokens": _sync_counter(snapshot.anomaly_tokens),
-            "models": [
-                {
-                    "model": _bounded_text(item.model, "Codex 模型名称", 80),
-                    "uses": _sync_counter(item.uses),
-                    "total_tokens": _sync_counter(item.total_tokens),
-                    "input_tokens": _sync_counter(item.input_tokens),
-                    "cached_input_tokens": _sync_counter(item.cached_input_tokens),
-                    "output_tokens": _sync_counter(item.output_tokens),
-                    "weighted_credits": _sync_nonnegative_number(item.weighted_credits),
-                }
-                for item in snapshot.model_usage[:20]
-            ],
-            "reasoning_efforts": [
-                {
-                    "effort": _sync_reasoning_effort(item.effort),
-                    "uses": _sync_counter(item.uses),
-                }
-                for item in snapshot.reasoning_usage[:20]
-            ],
-        }
-        for raw_model, item in zip(usage["models"], snapshot.model_usage[:20]):
-            if item.api_pricing:
-                pricing = _sync_api_pricing(item.api_pricing, item.total_tokens)
-                raw_model["api_pricing"] = [
-                    [bucket.speed, bucket.context, bucket.requests, bucket.total_tokens,
-                     bucket.priced_tokens, bucket.reference_usd]
-                    for bucket in pricing
-                ]
+        usage = _encode_usage(snapshot)
         packet = {
             "version": LAN_PROTOCOL_VERSION,
             "kind": kind,
@@ -250,17 +205,21 @@ class LanPacketCodec:
             summary = asdict(snapshot.credit_summary)
             _sync_credit_summary(summary)
             packet["credit_summary"] = summary
-        # Pricing details are optional. Preserve the original sync packet
-        # when many models would otherwise exceed the UDP size limit.
-        for raw_model in reversed(usage["models"]):
-            size = len(json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            if size <= MAX_PACKET_BYTES:
-                break
-            raw_model.pop("api_pricing", None)
-        if "credit_summary" in packet and len(json.dumps(
-            packet, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")) > MAX_PACKET_BYTES:
-            packet.pop("credit_summary")
+        # Always send the current set, never a delta or another device's claims.
+        if updated.microsecond:
+            packet["updated_us"] = updated.microsecond
+        if snapshot.device_claims:
+            packet["claims"] = [
+                {
+                    "device_id": _identity(c.device_id, "补登设备 ID"),
+                    "device_label": _bounded_text(c.device_label, "补登设备名称", MAX_DISPLAY_NAME_LENGTH),
+                    "usage": _encode_usage(c),
+                }
+                for c in snapshot.device_claims
+                if c.account_key == snapshot.account_key and c.window_resets_at == snapshot.window_resets_at
+                and c.device_id != snapshot.device_id and not c.device_claims
+            ]
+        _fit_usage_packet(packet)
         return packet
 
     @classmethod
@@ -461,36 +420,42 @@ class LanPacketCodec:
         usage = raw.get("usage")
         if not isinstance(usage, dict):
             raise LanProtocolError("Codex Token 用量无效")
+        micros = _sync_counter(raw.get("updated_us", 0))
+        if micros >= 1_000_000:
+            raise LanProtocolError("Codex 用量时间无效")
+        updated = datetime.fromtimestamp(updated_at, UTC).replace(microsecond=micros).isoformat()
+        claims = raw.get("claims", [])
+        if not isinstance(claims, list):
+            raise LanProtocolError("设备补登无效")
+        adjustments = []
+        seen = {sender_id}
+        for item in claims:
+            if not isinstance(item, dict) or not isinstance(item.get("usage"), dict):
+                raise LanProtocolError("设备补登无效")
+            device_id = _identity(item.get("device_id"), "补登设备 ID")
+            if device_id in seen:
+                raise LanProtocolError("设备补登目标重复")
+            seen.add(device_id)
+            adjustments.append(CodexDeviceUsageSnapshot(
+                account_key=account_key, window_resets_at=reset_at,
+                window_duration_minutes=duration, updated_at=updated,
+                device_id=device_id,
+                device_label=_bounded_text(item.get("device_label"), "补登设备名称", MAX_DISPLAY_NAME_LENGTH),
+                **_decode_usage(item["usage"]),
+            ))
         snapshot = CodexDeviceUsageSnapshot(
             account_key=account_key,
             device_id=sender_id,
             device_label=sender_name,
             window_resets_at=reset_at,
             window_duration_minutes=duration,
-            updated_at=datetime.fromtimestamp(updated_at, UTC).isoformat(),
-            input_tokens=_sync_counter(usage.get("input_tokens")),
-            cached_input_tokens=_sync_counter(usage.get("cached_input_tokens")),
-            cache_write_input_tokens=_sync_counter(usage.get("cache_write_input_tokens", 0)),
-            output_tokens=_sync_counter(usage.get("output_tokens")),
-            reasoning_output_tokens=_sync_counter(usage.get("reasoning_output_tokens", 0)),
-            total_tokens=_sync_counter(usage.get("total_tokens")),
-            requests=_sync_counter(usage.get("requests")),
-            model_usage=_sync_model_usage(usage.get("models")),
-            reasoning_usage=_sync_reasoning_usage(usage.get("reasoning_efforts")),
+            updated_at=updated,
             account_label=_optional_bounded_text(raw.get("account_label"), 100),
             plan_type=_optional_bounded_text(raw.get("plan_type"), 40),
             account_used_percent=_sync_percent(raw.get("account_used_percent")),
             credit_summary=_sync_credit_summary(raw.get("credit_summary")),
-            fast_uses=_sync_counter(usage.get("fast_uses", 0)),
-            standard_uses=_sync_counter(usage.get("standard_uses", 0)),
-            files_scanned=_sync_counter(usage.get("files_scanned", 0)),
-            files_skipped=_sync_counter(usage.get("files_skipped", 0)),
-            scan_status=_sync_scan_status(usage.get("scan_status")),
-            weighted_credits=_sync_nonnegative_number(usage.get("weighted_credits")),
-            weighted_complete=_sync_bool(usage.get("weighted_complete", False)),
-            weight_version=_sync_weight_version(usage.get("weight_version")),
-            pending_tokens=_sync_counter(usage.get("pending_tokens", 0)),
-            anomaly_tokens=_sync_counter(usage.get("anomaly_tokens", 0)),
+            device_claims=tuple(adjustments),
+            **_decode_usage(usage),
         )
         return ReceivedCodexUsageSync(
             kind=str(raw["kind"]),
@@ -591,6 +556,101 @@ class LanPacketCodec:
         if raw.get("kind") not in expected_kind:
             raise LanProtocolError("消息类型无效")
         return raw
+
+
+def _encode_usage(snapshot: CodexDeviceUsageSnapshot) -> dict[str, Any]:
+    usage = {
+        "input_tokens": _sync_counter(snapshot.input_tokens),
+        "cached_input_tokens": _sync_counter(snapshot.cached_input_tokens),
+        "cache_write_input_tokens": _sync_counter(snapshot.cache_write_input_tokens),
+        "output_tokens": _sync_counter(snapshot.output_tokens),
+        "reasoning_output_tokens": _sync_counter(snapshot.reasoning_output_tokens),
+        "total_tokens": _sync_counter(snapshot.total_tokens),
+        "requests": _sync_counter(snapshot.requests),
+        "fast_uses": _sync_counter(snapshot.fast_uses),
+        "standard_uses": _sync_counter(snapshot.standard_uses),
+        "files_scanned": _sync_counter(snapshot.files_scanned),
+        "files_skipped": _sync_counter(snapshot.files_skipped),
+        "scan_status": _sync_scan_status(snapshot.scan_status),
+        "weighted_credits": _sync_nonnegative_number(snapshot.weighted_credits),
+        "weighted_complete": snapshot.weighted_complete,
+        "weight_version": _sync_weight_version(snapshot.weight_version),
+        "pending_tokens": _sync_counter(snapshot.pending_tokens),
+        "anomaly_tokens": _sync_counter(snapshot.anomaly_tokens),
+        "models": [
+            {
+                "model": _bounded_text(item.model, "Codex 模型名称", 80),
+                "uses": _sync_counter(item.uses),
+                "total_tokens": _sync_counter(item.total_tokens),
+                "input_tokens": _sync_counter(item.input_tokens),
+                "cached_input_tokens": _sync_counter(item.cached_input_tokens),
+                "output_tokens": _sync_counter(item.output_tokens),
+                "weighted_credits": _sync_nonnegative_number(item.weighted_credits),
+            }
+            for item in snapshot.model_usage[:20]
+        ],
+        "reasoning_efforts": [
+            {
+                "effort": _sync_reasoning_effort(item.effort),
+                "uses": _sync_counter(item.uses),
+            }
+            for item in snapshot.reasoning_usage[:20]
+        ],
+    }
+    for raw_model, item in zip(usage["models"], snapshot.model_usage[:20]):
+        if item.api_pricing:
+            pricing = _sync_api_pricing(item.api_pricing, item.total_tokens)
+            raw_model["api_pricing"] = [
+                [bucket.speed, bucket.context, bucket.requests, bucket.total_tokens,
+                 bucket.priced_tokens, bucket.reference_usd]
+                for bucket in pricing
+            ]
+    return usage
+
+
+def _decode_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return dict(
+        input_tokens=_sync_counter(usage.get("input_tokens")),
+        cached_input_tokens=_sync_counter(usage.get("cached_input_tokens")),
+        cache_write_input_tokens=_sync_counter(usage.get("cache_write_input_tokens", 0)),
+        output_tokens=_sync_counter(usage.get("output_tokens")),
+        reasoning_output_tokens=_sync_counter(usage.get("reasoning_output_tokens", 0)),
+        total_tokens=_sync_counter(usage.get("total_tokens")),
+        requests=_sync_counter(usage.get("requests")),
+        model_usage=_sync_model_usage(usage.get("models")),
+        reasoning_usage=_sync_reasoning_usage(usage.get("reasoning_efforts")),
+        fast_uses=_sync_counter(usage.get("fast_uses", 0)),
+        standard_uses=_sync_counter(usage.get("standard_uses", 0)),
+        files_scanned=_sync_counter(usage.get("files_scanned", 0)),
+        files_skipped=_sync_counter(usage.get("files_skipped", 0)),
+        scan_status=_sync_scan_status(usage.get("scan_status")),
+        weighted_credits=_sync_nonnegative_number(usage.get("weighted_credits")),
+        weighted_complete=_sync_bool(usage.get("weighted_complete", False)),
+        weight_version=_sync_weight_version(usage.get("weight_version")),
+        pending_tokens=_sync_counter(usage.get("pending_tokens", 0)),
+        anomaly_tokens=_sync_counter(usage.get("anomaly_tokens", 0)),
+    )
+
+
+def _fit_usage_packet(packet: dict[str, Any]) -> None:
+    """Preserve every target and total, trimming optional detail to fit one datagram."""
+    def fits() -> bool:
+        return len(json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= MAX_PACKET_BYTES
+
+    usages = [packet["usage"], *(c["usage"] for c in packet.get("claims", ()))]
+    for usage in reversed(usages):
+        for model in reversed(usage["models"]):
+            if fits():
+                return
+            model.pop("api_pricing", None)
+    if not fits():
+        packet.pop("credit_summary", None)
+    for usage in reversed(usages):
+        for key in ("models", "reasoning_efforts"):
+            while usage[key] and not fits():
+                usage[key].pop()
+    if not fits():
+        raise LanProtocolError("设备补登汇总超出局域网单包上限，本次未发送")
 
 
 def _identity(value: object, label: str) -> str:

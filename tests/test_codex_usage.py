@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 import json
 from io import StringIO
@@ -1749,3 +1749,88 @@ def test_missing_reset_card_expiry_retries_once_for_same_account(tmp_path, outco
     summary = codex_usage_module.CodexCreditSummary.from_report(report)
     assert summary.reset_count == 1
     assert len(summary.reset_expiries) == (1 if outcome == "complete" else 0)
+
+
+def test_device_claim_excludes_events_from_local_scan_and_survives_resync(tmp_path: Path) -> None:
+    now = datetime.now(UTC).replace(microsecond=0)
+    reset = now + timedelta(days=6)
+    epoch = int(reset.timestamp())
+    key = "a" * 24
+    limit = _weekly_limit(reset)
+    session = tmp_path / "sessions/rollout-claim.jsonl"
+    when = now - timedelta(minutes=5)
+    _write_speed_setting(session, timestamp=when, service_tier="default")
+    _write_model_context(session, timestamp=when, model="gpt-6.2-sol", turn_id="first")
+    for offset, amount in [(0, 1000), (12, 700), (20, 200)]:
+        _write_token_event(
+            session, timestamp=when + timedelta(seconds=offset), reset=reset + timedelta(seconds=offset),
+            used_percent=1, total_tokens=amount, input_tokens=amount,
+        )
+    usage = scan_local_codex_usage(tmp_path, limit, now=now)
+    assert usage.pending_tokens.total_tokens == 900
+    assert usage.tokens.total_tokens == 1000
+    report = CodexUsageReport(
+        account=CodexAccount(key, "us*****@example.com", "pro"),
+        rate_limits=(limit,), primary_limit=limit, account_tokens=AccountTokenSummary(),
+        daily_usage=(), local_usage=usage, fetched_at=now, codex_home=tmp_path,
+    )
+    peer = CodexDeviceUsageSnapshot.from_report(report, device_id="peer", device_label="办公电脑")
+    claim = codex_usage_module.pending_device_usage(report, peer)
+    with pytest.raises(ValueError):
+        codex_usage_module.pending_device_usage(report, replace(peer, account_key="b" * 24))
+    with pytest.raises(ValueError):
+        codex_usage_module.pending_device_usage(report, replace(peer, window_resets_at=epoch + 60))
+    path = tmp_path / "claims.json"
+    path.write_text(json.dumps({"schema_version": 1, "claims": {f"{key}:{epoch}": ["existing"]}}))
+    store = CodexManualAttributionStore(path)
+    assert store.claim(key, epoch, usage.pending_event_ids, device_usage=claim) == 2
+    store = CodexManualAttributionStore(path)
+    assert store.device_claims(key, epoch + 60) == ()
+    assert store.device_claims("b" * 24, epoch) == ()
+    with pytest.raises(ValueError):
+        store.claim(key, epoch, usage.pending_event_ids, device_usage=claim)
+    with pytest.raises(ValueError):
+        store.claim(key, epoch, usage.pending_event_ids)
+    assert store.claim(key, epoch, ["new"]) == 1
+    local, assigned = store.event_sets(key, epoch)
+    assert local == {"existing", "new"}
+    assert assigned == set(usage.pending_event_ids)
+    scanned = scan_local_codex_usage(
+        tmp_path, limit, now=now, claimed_event_ids=local, assigned_event_ids=assigned,
+    )
+    assert scanned.tokens == usage.tokens
+    assert not scanned.pending_event_ids
+    assert scanned.pending_tokens.total_tokens == 0
+    outgoing = CodexDeviceUsageSnapshot.from_report(
+        replace(report, local_usage=scanned), device_id="local", device_label="本机",
+    )
+    assert outgoing.total_tokens == 1000 and not outgoing.pending_tokens
+    batches = store.device_claims(key, epoch)
+    assert batches == (claim,)
+    assert codex_usage_module.apply_device_claims((), batches) == batches
+    combined, = codex_usage_module.apply_device_claims((peer,), batches)
+    assert combined.total_tokens == 1900
+    assert combined.requests == 3 and combined.standard_uses == 2
+    assert combined.model_usage[0].total_tokens == 1900
+    assert combined.model_usage[0].api_pricing[0].requests == 3
+    assert combined.weighted_credits == pytest.approx(peer.weighted_credits + claim.weighted_credits)
+    assert combined.reasoning_usage[0].uses == 2
+    newer = replace(peer, device_label="新名字", total_tokens=1300)
+    refreshed, = codex_usage_module.apply_device_claims((newer,), batches)
+    assert refreshed.total_tokens == 2200 and refreshed.device_label == "新名字"
+    assert peer.total_tokens == 1000
+    # Older clients can display a pre-corrected snapshot but will replace it on sync.
+    raw = json.loads(path.read_bytes())
+    raw["legacy_snapshots"] = {
+        codex_usage_module._device_cycle_key(peer): {
+            "original": asdict(peer),
+            "display": asdict(combined),
+        }
+    }
+    path.write_text(json.dumps(raw))
+    assert store.display_devices((combined,), batches) == (combined,)
+    assert store.display_devices((newer,), batches) == (refreshed,)
+    store.undo_device_claim(claim)
+    assert store.display_devices((combined,), ()) == (peer,)
+    assert not store.device_claims(key, epoch)
+    assert store.event_sets(key, epoch) == (local, frozenset())

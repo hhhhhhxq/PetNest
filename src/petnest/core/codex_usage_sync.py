@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import sqlite3
 from queue import Empty, Queue
@@ -226,6 +226,17 @@ class CodexUsageSyncCoordinator(QObject):
             self.status_changed.emit(f"Codex 用量同步失败：{error}")
             return
         self._record_credits(snapshot)
+        # Send target identities only to peers already seen in the same account window.
+        eligible: set[str] = set()
+        if snapshot.device_claims:
+            latest: dict[str, CodexDeviceUsageSnapshot] = {}
+            for peer in self.store.load():
+                latest.setdefault(peer.device_id, peer)
+            eligible = {
+                peer.device_id for peer in latest.values()
+                if peer.account_key == snapshot.account_key
+                and abs(peer.window_resets_at - snapshot.window_resets_at) <= 10
+            }
         for peer_id in peer_ids:
             request_id = uuid.uuid4().hex
             self._pending[request_id] = _PendingRequest(
@@ -235,7 +246,10 @@ class CodexUsageSyncCoordinator(QObject):
             if not self.service.send_codex_usage_sync(
                 target_device_id=peer_id,
                 request_id=request_id,
-                snapshot=snapshot,
+                snapshot=(
+                    snapshot if not snapshot.device_claims or peer_id in eligible
+                    else replace(snapshot, device_claims=())
+                ),
             ):
                 self._pending.pop(request_id, None)
 
@@ -254,6 +268,8 @@ class CodexUsageSyncCoordinator(QObject):
         except (OSError, ValueError) as error:
             self.status_changed.emit(f"Codex 用量同步失败：{error}")
             return
+        if local.account_key != incoming.account_key or abs(local.window_resets_at - incoming.window_resets_at) > 10:
+            local = replace(local, device_claims=())
         self._record_credits(local)
         self._trusted_peer_ids.add(incoming.device_id)
         if not self._periodic_timer.isActive():

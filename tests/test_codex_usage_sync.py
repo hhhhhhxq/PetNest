@@ -29,6 +29,8 @@ from petnest.core.codex_usage import (
     CodexTokenUsage,
     CodexUsageReport,
     LocalCodexUsage,
+    apply_device_claims,
+    pending_device_usage,
 )
 from petnest.core.codex_usage_sync import CodexUsageSyncCoordinator
 from petnest.core.lan_interaction import LanPacketCodec, LanProtocolError
@@ -364,6 +366,27 @@ def test_manual_ip_connection_mutually_syncs_same_account_device_totals(qtbot, t
     reopened = CodexDeviceUsageStore(tmp_path / "first-devices.json")
     assert reopened.load()[0].device_id == "second-device"
 
+    # Send the correction twice over loopback, then reopen the receiving store.
+    correction = pending_device_usage(replace(
+        first_report, local_usage=replace(first_report.local_usage, pending_tokens=CodexTokenUsage(
+            input_tokens=650, output_tokens=50, total_tokens=700, requests=1,
+        )),
+    ), first_remote[0])
+    corrected = replace(first_report, fetched_at=datetime.now(UTC), device_claims=(correction,))
+    first_sync.sync_report(corrected)
+    first_sync.sync_report(corrected)
+    qtbot.waitUntil(lambda: bool(second_store.load()[0].device_claims), timeout=5_000)
+    received, = CodexDeviceUsageStore(second_store.path).load()
+    assert received.total_tokens == 1000
+    assert len(received.device_claims) == 1
+    adjusted, = apply_device_claims(first_remote, received.device_claims)
+    assert adjusted.total_tokens == 2700
+    assert not first_store.load()[0].device_claims
+    first_sync.sync_report(replace(first_report, fetched_at=datetime.now(UTC)))
+    qtbot.waitUntil(lambda: not second_store.load()[0].device_claims, timeout=5_000)
+    second_store.save(received)
+    assert not second_store.load()[0].device_claims  # late response cannot resurrect undo
+
     first_sync.stop()
     second_sync.stop()
     first_service.stop()
@@ -443,3 +466,66 @@ def test_lan_peers_exchange_different_accounts_without_merging_them(qtbot, tmp_p
     second_sync.stop()
     first_service.stop()
     second_service.stop()
+
+
+def test_claim_packet_scope_privacy_and_validation(tmp_path):
+    reset = datetime.now(UTC) + timedelta(days=6)
+    report = _report(tmp_path, total_tokens=1000, reset=reset)
+    peer = CodexDeviceUsageSnapshot.from_report(report, device_id="other", device_label="Office")
+    report = replace(report, local_usage=replace(
+        report.local_usage,
+        pending_event_ids=("secret-event",),
+        pending_tokens=CodexTokenUsage(input_tokens=700, total_tokens=700, requests=1),
+    ))
+    correction = pending_device_usage(report, peer)
+    report = replace(report, device_claims=(
+        correction, replace(correction, updated_at=reset.isoformat()),
+        replace(correction, account_key="b" * 24), replace(correction, window_resets_at=2_000_000_000),
+        replace(correction, device_id="sender"),
+    ))
+    snapshot = CodexDeviceUsageSnapshot.from_report(report, device_id="sender", device_label="Home")
+    assert len(snapshot.device_claims) == 1
+    assert snapshot.device_claims[0].total_tokens == 1400
+    packet = LanPacketCodec.codex_usage_sync(
+        kind="codex_usage_sync_request", request_id="request", target_device_id="other", snapshot=snapshot,
+    )
+    encoded = LanPacketCodec.encode(packet)
+    assert b"secret-event" not in encoded and b"pending_event_ids" not in encoded
+    received = LanPacketCodec.decode_codex_usage_sync(encoded, local_device_id="other").snapshot
+    assert received.device_claims[0].total_tokens == 1400
+    packet["claims"][0]["usage"]["total_tokens"] = -1
+    with pytest.raises(LanProtocolError):
+        LanPacketCodec.decode_codex_usage_sync(LanPacketCodec.encode(packet), local_device_id="other")
+    packet["claims"][0]["usage"]["total_tokens"] = 1400
+    packet["claims"] *= 2
+    with pytest.raises(LanProtocolError, match="重复"):
+        LanPacketCodec.decode_codex_usage_sync(LanPacketCodec.encode(packet), local_device_id="other")
+    packet.pop("claims")
+    assert not LanPacketCodec.decode_codex_usage_sync(
+        LanPacketCodec.encode(packet), local_device_id="other",
+    ).snapshot.device_claims
+
+
+def test_claim_targets_only_sent_to_matching_recent_peers(qtbot, tmp_path, monkeypatch):
+    reset = datetime.now(UTC) + timedelta(days=6)
+    report = _report(tmp_path, total_tokens=1000, reset=reset)
+    target = CodexDeviceUsageSnapshot.from_report(report, device_id="office", device_label="Office")
+    report = replace(report, device_claims=(target,))
+    service = LanInteractionService(device_id="home", display_name="Home", pet_name="Pet", port=0)
+    store = CodexDeviceUsageStore(tmp_path / "devices.json")
+    store.save(target)
+    store.save(replace(target, device_id="switched"))
+    store.save(replace(target, device_id="switched", account_key="b" * 24,
+                       updated_at=(report.fetched_at + timedelta(seconds=1)).isoformat()))
+    store.save(replace(target, device_id="other-cycle", window_resets_at=target.window_resets_at - 200))
+    sync = CodexUsageSyncCoordinator(service, store, device_label=lambda: "Home")
+    sent = {}
+
+    def send(**kwargs):
+        sent[kwargs["target_device_id"]] = kwargs["snapshot"].device_claims
+        return True
+
+    monkeypatch.setattr(service, "send_codex_usage_sync", send)
+    sync._send_report(report, ("office", "switched", "other-cycle", "unknown"))
+    assert sent == {"office": (target,), "switched": (), "other-cycle": (), "unknown": ()}
+    sync.stop()

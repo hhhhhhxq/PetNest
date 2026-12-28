@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -53,6 +53,7 @@ from petnest.core.codex_usage import (
     CodexUsageHistoryStore,
     CodexUsageReport,
     CodexWeightEstimate,
+    apply_device_claims,
     breakdown_codex_device_weight,
     codex_device_usage_path,
     codex_manual_attribution_path,
@@ -60,6 +61,7 @@ from petnest.core.codex_usage import (
     estimate_codex_device_weight,
     estimate_codex_api_reference,
     is_codex_unstarted_device_cycle,
+    pending_device_usage,
 )
 from petnest.core.credit_tracking import CreditTracker
 from petnest.ui.credit_usage_dialog import CreditUsageDialog, summary_text
@@ -112,7 +114,10 @@ class CodexUsageDialog(QDialog):
         self._history = CodexUsageHistoryStore(history_path)
         self._manual_attributions = CodexManualAttributionStore(codex_manual_attribution_path(history_path))
         self._device_history = CodexDeviceUsageStore(codex_device_usage_path(history_path))
-        self._client_factory = client_factory
+        self._client_factory = (
+            (lambda: CodexUsageClient(manual_attribution_store=self._manual_attributions))
+            if client_factory is CodexUsageClient else client_factory
+        )
         self._device_id = str(device_id)
         self._device_label = str(device_label).strip() or "当前电脑"
         self._on_connect_device = on_connect_device
@@ -300,6 +305,16 @@ class CodexUsageDialog(QDialog):
         self.local_attribution_label = QLabel("待归属 / 标签异常  —", local_card)
         self.local_attribution_label.setObjectName("mutedLabel")
         self.local_attribution_label.setWordWrap(True)
+        self.claim_device_selector = QComboBox(local_card)
+        self.claim_device_selector.setAccessibleName("补登设备")
+        self.claim_device_selector.setToolTip("仅显示当前账号、本周期已同步的设备")
+        self.claim_device_selector.setMinimumContentsLength(8)
+        self.claim_device_selector.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.claim_device_selector.hide()
+        self.undo_claim_button = QPushButton(local_card)
+        self.undo_claim_button.clicked.connect(self._undo_device_claim)
+        self.undo_claim_button.hide()
+        self._last_device_claim: CodexDeviceUsageSnapshot | None = None
         self.claim_pending_button = QPushButton("补登到当前账号", local_card)
         self.claim_pending_button.setToolTip("将当前待归属日志事件人工绑定到当前登录账号和本额度周期")
         self.claim_pending_button.clicked.connect(self._claim_pending_tokens)
@@ -375,7 +390,11 @@ class CodexUsageDialog(QDialog):
         local_layout.addWidget(self.local_requests_label)
         local_layout.addWidget(self.local_weighted_label)
         local_layout.addWidget(self.local_attribution_label)
-        local_layout.addWidget(self.claim_pending_button)
+        claim_row = QHBoxLayout()
+        claim_row.addWidget(self.claim_device_selector, 1)
+        claim_row.addWidget(self.claim_pending_button)
+        local_layout.addLayout(claim_row)
+        local_layout.addWidget(self.undo_claim_button)
         local_layout.addWidget(self.local_models_label)
         local_layout.addWidget(self.local_speed_label)
         local_layout.addWidget(self.local_reasoning_label)
@@ -449,6 +468,8 @@ class CodexUsageDialog(QDialog):
         if self._worker is not None:
             return
         self.refresh_button.setEnabled(False)
+        self.claim_pending_button.setEnabled(False)
+        self.undo_claim_button.setEnabled(False)
         self.loading_bar.show()
         self.status_label.setStyleSheet("")
         self.status_label.setText("正在读取当前 Codex 账号、周额度和本机会话…")
@@ -460,6 +481,51 @@ class CodexUsageDialog(QDialog):
         self._worker = Thread(target=self._fetch_worker, name="petnest-codex-usage", daemon=True)
         self._worker.start()
         self._poll_timer.start()
+
+    def _show_claim_controls(
+        self, devices: tuple[CodexDeviceUsageSnapshot, ...],
+        claims: tuple[CodexDeviceUsageSnapshot, ...],
+    ) -> None:
+        selector = self.claim_device_selector
+        previous = selector.currentData()
+        selector.clear()
+        selector.addItem(f"{self._device_label}（本机）", "")
+        names = Counter(peer.device_label for peer in devices)
+        for peer in devices:
+            label = peer.device_label
+            if names[label] > 1:
+                label += f"（{peer.device_id[-6:]}）"
+            selector.addItem(label, peer.device_id)
+        if previous:
+            selector.setCurrentIndex(max(0, selector.findData(previous)))
+        selector.setVisible(bool(devices) and self.claim_pending_button.isEnabled())
+        self.claim_pending_button.setText("补登到所选设备" if devices else "补登到当前账号")
+        self._last_device_claim = claims[-1] if claims else None
+        self.undo_claim_button.setVisible(bool(claims))
+        self.undo_claim_button.setEnabled(bool(claims) and self._worker is None)
+        if claims:
+            last = claims[-1]
+            self.undo_claim_button.setText(f"撤销上次补登 · {last.device_label} · {last.total_tokens:,} Token")
+
+    def _undo_device_claim(self) -> None:
+        last = self._last_device_claim
+        if not last or self._worker is not None:
+            return
+        choice = QMessageBox.question(
+            self, "撤销设备补登",
+            f"撤销给 {last.device_label} 的 {last.total_tokens:,} Token 补登？\n"
+            "将按本机日志重新判断归属，并在下次同步时撤回这笔补登。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if choice != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._manual_attributions.undo_device_claim(last)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "撤销失败", str(error))
+            return
+        self.refresh_usage()
 
     def _claim_pending_tokens(self, _checked: bool = False) -> None:
         report = self._live_report
@@ -477,12 +543,32 @@ class CodexUsageDialog(QDialog):
         if window is None or window.resets_at is None:
             QMessageBox.warning(self, "无法补登", "当前账号没有可确认的额度周期。")
             return
-        tokens = report.local_usage.pending_tokens.total_tokens
+        reset_epoch = int(window.resets_at.timestamp())
+        device_id = self.claim_device_selector.currentData()
+        device_usage = None
+        target = f"{self._device_label}（本机）"
+        note = "只保存本地归属，不会修改 Codex 官方额度或原始会话日志。"
+        if device_id:
+            devices = self._device_history.load(
+                account_key=report.account.key, window_resets_at=reset_epoch,
+                exclude_device_id=self._device_id or None,
+            )
+            peer = next((d for d in devices if d.device_id == device_id), None)
+            if peer is None:
+                QMessageBox.warning(self, "无法补登", "该设备的同步记录已变化，请刷新后再试。")
+                return
+            device_usage = pending_device_usage(report, peer)
+            target = f"{peer.device_label}（设备尾号 {peer.device_id[-6:]}）"
+            note = (
+                "补登汇总将同步给同账号同周期的局域网设备，不会修改官方额度。"
+                "请确认对方未统计过这批记录，跨设备无法自动去重。"
+            )
+        pending = report.local_usage.pending_tokens
         choice = QMessageBox.question(
             self,
             "补登待归属 Token",
-            f"确认将 {tokens:,} 个待归属 Token 补登到当前账号 {report.account.label}？\n\n"
-            "该操作只保存 PetNest 本地归属，不会修改 Codex 官方额度或原始会话日志。",
+            f"将本次全部 {pending.total_tokens:,} 个待归属 Token（{pending.requests:,} 次请求）"
+            f"补登到 {target}？\n账号 {report.account.label} · 本周期\n\n{note}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -491,8 +577,9 @@ class CodexUsageDialog(QDialog):
         try:
             count = self._manual_attributions.claim(
                 report.account.key,
-                int(window.resets_at.timestamp()),
+                reset_epoch,
                 report.local_usage.pending_event_ids,
+                device_usage=device_usage,
             )
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "补登失败", str(error))
@@ -550,6 +637,7 @@ class CodexUsageDialog(QDialog):
             # The worker began before the new prices arrived.
             self.refresh_usage()
             return
+        self.claim_device_selector.clear()
         self._live_report = payload
         self._last_refresh_at = monotonic()
         if self._price_refresh:
@@ -832,7 +920,7 @@ class CodexUsageDialog(QDialog):
             f"待归属 {_number(local.pending_tokens.total_tokens)} Token · "
             f"标签异常 {_number(local.anomaly_tokens.total_tokens)} Token"
         )
-        self.claim_pending_button.setEnabled(bool(local.pending_event_ids))
+        self.claim_pending_button.setEnabled(bool(local.pending_event_ids) and self._worker is None)
         self.claim_pending_button.setVisible(True)
         self.local_models_label.setText(_model_usage_label(local.model_usage))
         self.local_speed_label.setText(
@@ -857,6 +945,7 @@ class CodexUsageDialog(QDialog):
         self._show_synced_devices(
             account_key=report.account.key,
             reset_epoch=reset_epoch,
+            live=True,
             local_tokens=tokens,
             local_models=local.model_usage,
             local_fast_uses=local.fast_uses,
@@ -872,6 +961,8 @@ class CodexUsageDialog(QDialog):
         )
 
     def _show_snapshot(self, snapshot: CodexAccountSnapshot) -> None:
+        self.claim_device_selector.hide()
+        self.undo_claim_button.hide()
         self.claim_pending_button.setVisible(False)
         self.claim_pending_button.setEnabled(False)
         self.current_account_label.setText(
@@ -998,6 +1089,8 @@ class CodexUsageDialog(QDialog):
         self,
         devices: tuple[CodexDeviceUsageSnapshot, ...],
     ) -> None:
+        self.claim_device_selector.hide()
+        self.undo_claim_button.hide()
         self.claim_pending_button.setVisible(False)
         self.claim_pending_button.setEnabled(False)
         latest = max(devices, key=lambda item: item.updated_at)
@@ -1031,6 +1124,8 @@ class CodexUsageDialog(QDialog):
         self.local_reasoning_label.setText("推理强度  —")
         self.local_scan_label.setText("日志匹配  本机未登录该账号")
         self.local_quota_change_label.setText("账号额度来自最近一次局域网同步")
+        incoming = tuple(c for source in devices for c in source.device_claims)
+        devices = apply_device_claims(devices, incoming)
         known_devices = tuple(
             item
             for item in devices
@@ -1085,6 +1180,7 @@ class CodexUsageDialog(QDialog):
     def _show_synced_devices(
         self,
         *,
+        live: bool = False,
         account_key: str,
         reset_epoch: int | None,
         local_tokens: CodexTokenUsage,
@@ -1101,6 +1197,8 @@ class CodexUsageDialog(QDialog):
         account_used_percent: float | None,
     ) -> None:
         if reset_epoch is None:
+            self.claim_device_selector.hide()
+            self.undo_claim_button.hide()
             self.synced_devices_label.setText("局域网同步  当前额度周期未知")
             self.all_devices_total_label.setText("多电脑合计  —")
             self.quota_attribution_label.setText("额度归属  当前额度周期未知")
@@ -1115,6 +1213,60 @@ class CodexUsageDialog(QDialog):
             window_resets_at=reset_epoch,
             exclude_device_id=self._device_id or None,
         )
+        try:
+            claims = self._manual_attributions.device_claims(account_key, reset_epoch)
+        except ValueError as error:
+            claims = ()
+            self.local_attribution_label.setText(str(error))
+            self.claim_pending_button.setEnabled(False)
+        if live:
+            self._show_claim_controls(devices, claims)
+        synced_count = len(devices)
+        incoming = tuple(c for source in devices for c in source.device_claims)
+        for_local = tuple(c for c in incoming if c.device_id == self._device_id)
+        for_others = tuple(c for c in incoming if c.device_id != self._device_id)
+        devices = self._manual_attributions.display_devices(devices, claims + for_others)
+        if for_local:
+            # Merge only for display. Keep the report sent to peers and the raw history intact.
+            base = CodexDeviceUsageSnapshot(
+                account_key=account_key, window_resets_at=reset_epoch,
+                window_duration_minutes=for_local[0].window_duration_minutes,
+                updated_at=for_local[0].updated_at, device_id=self._device_id,
+                device_label=self._device_label, **asdict(local_tokens),
+                model_usage=local_models, reasoning_usage=local_reasoning_usage,
+                fast_uses=local_fast_uses, standard_uses=local_standard_uses,
+                weight_version=local_weight_version, weighted_credits=local_weighted_credits,
+                weighted_complete=local_weighted_complete, scan_status=local_scan_status,
+            )
+            adjusted, = apply_device_claims((base,), for_local)
+            local_tokens = adjusted.tokens
+            local_models = adjusted.model_usage
+            local_reasoning_usage = adjusted.reasoning_usage
+            local_fast_uses, local_standard_uses = adjusted.fast_uses, adjusted.standard_uses
+            local_weight_version = adjusted.weight_version
+            local_weighted_complete = adjusted.weighted_complete
+            local_weighted_credits = adjusted.weighted_credits
+            local_scan_status = adjusted.scan_status
+            self.local_total_label.setText(f"Token  {adjusted.total_tokens:,}")
+            self.local_breakdown_label.setText(
+                f"输入 / 输出 / 缓存  {adjusted.input_tokens:,} / {adjusted.output_tokens:,} / "
+                f"{adjusted.cached_input_tokens:,}"
+            )
+            self.local_breakdown_label.setToolTip(
+                f"本机日志 {base.total_tokens:,} Token，收到补登 {adjusted.total_tokens - base.total_tokens:,} Token"
+            )
+            self.local_requests_label.setText(f"模型请求  {adjusted.requests:,}")
+            self.local_weighted_label.setText(_weighted_usage_label(
+                adjusted.weighted_credits, adjusted.weighted_complete,
+            ))
+            self.local_models_label.setText(_model_usage_label(local_models))
+            self.local_speed_label.setText("速度占比  " + _speed_usage_label(
+                local_fast_uses, local_standard_uses, local_models, adjusted.requests,
+            ))
+            self.local_reasoning_label.setText("推理强度  " + _reasoning_usage_label(local_reasoning_usage))
+            self.local_attribution_label.setText(
+                self.local_attribution_label.text() + f" · 收到补登 {adjusted.total_tokens - base.total_tokens:,} Token"
+            )
         if not devices:
             self.synced_devices_label.setText("局域网同步  尚未同步其他电脑")
             self.all_devices_total_label.setText(
@@ -1153,7 +1305,13 @@ class CodexUsageDialog(QDialog):
                 combined += device.tokens
                 known_count += 1
         labels = "、".join(device.device_label for device in devices)
-        self.synced_devices_label.setText(f"局域网同步  已同步 {len(devices)} 台其他电脑")
+        for source in devices:
+            for correction in source.device_claims:
+                labels += f"\n{source.device_label} → {correction.device_label}  {correction.total_tokens:,} Token"
+        sync_text = f"局域网同步  已同步 {synced_count} 台其他电脑"
+        if claims or incoming:
+            sync_text += f" · 含设备补登 {sum(c.total_tokens for c in claims + incoming):,} Token"
+        self.synced_devices_label.setText(sync_text)
         self.synced_devices_label.setToolTip(labels)
         self.all_devices_total_label.setText(
             (

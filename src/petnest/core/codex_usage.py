@@ -163,6 +163,16 @@ class CodexReasoningUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class _UsageDetails:
+    model_usage: tuple[CodexModelUsage, ...] = ()
+    reasoning_usage: tuple[CodexReasoningUsage, ...] = ()
+    fast_uses: int = 0
+    standard_uses: int = 0
+    weighted_credits: float | None = None
+    weighted_complete: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class LocalCodexUsage:
     tokens: CodexTokenUsage = CodexTokenUsage()
     model_usage: tuple[CodexModelUsage, ...] = ()
@@ -179,6 +189,7 @@ class LocalCodexUsage:
     files_scanned: int = 0
     files_skipped: int = 0
     pending_event_ids: tuple[str, ...] = ()
+    pending_details: _UsageDetails = _UsageDetails()
     weight_version: int = field(default_factory=lambda: codex_pricing.active.version)
 
     @property
@@ -225,6 +236,7 @@ class CodexUsageReport:
     codex_home: Path
     rate_limit_reset_credits: CodexRateLimitResetAvailability | None = None
     account_tokens_warning: str | None = None
+    device_claims: tuple[CodexDeviceUsageSnapshot, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -423,41 +435,126 @@ class CodexManualAttributionStore:
         self.path = path
         self._lock = RLock()
 
-    def claimed_event_ids(self, account_key: str, reset_epoch: int) -> frozenset[str]:
-        with self._lock:
-            raw = self._load()
-        key = f"{account_key}:{reset_epoch}"
-        values = raw.get("claims", {}).get(key, []) if isinstance(raw.get("claims"), dict) else []
-        if not isinstance(values, list):
-            return frozenset()
-        return frozenset(value for value in values if isinstance(value, str) and value)
+    def _cycle(self, raw: dict, key: str) -> tuple[set[str], list[dict]]:
+        claims = raw.get("claims", {})
+        devices = raw.get("device_claims", {})
+        if not isinstance(claims, dict) or not isinstance(devices, dict):
+            raise ValueError("补登记录无法读取")
+        local = claims.get(key, [])
+        batches = devices.get(key, [])
+        if not isinstance(local, list) or not isinstance(batches, list):
+            raise ValueError("补登记录格式无效")
+        return {value for value in local if isinstance(value, str) and value}, batches
 
-    def claim(self, account_key: str, reset_epoch: int, event_ids: Iterable[str]) -> int:
+    def read_cycle(
+        self, account_key: str, reset_epoch: int,
+    ) -> tuple[frozenset[str], frozenset[str], tuple[CodexDeviceUsageSnapshot, ...]]:
+        """Read event exclusions and outgoing totals from one atomic revision."""
+        with self._lock:
+            local, batches = self._cycle(self._load(), f"{account_key}:{reset_epoch}")
+        assigned: set[str] = set()
+        claims: list[CodexDeviceUsageSnapshot] = []
+        for batch in batches:
+            try:
+                events = batch["events"]
+                usage = _stored_device_snapshot(batch["usage"])
+                if (
+                    not isinstance(events, list) or not all(isinstance(e, str) and e for e in events)
+                    or len(set(events)) != usage.requests or assigned.intersection(events)
+                    or local.intersection(events) or usage.account_key != account_key
+                    or usage.window_resets_at != reset_epoch or usage.device_claims
+                    or not _valid_device_snapshot(usage, local_claim=True)
+                ):
+                    raise ValueError("设备补登记录不匹配")
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError("设备补登记录无效，已保留原文件") from error
+            assigned.update(events)
+            claims.append(usage)
+        return frozenset(local), frozenset(assigned), tuple(claims)
+
+    def event_sets(self, account_key: str, reset_epoch: int) -> tuple[frozenset[str], frozenset[str]]:
+        return self.read_cycle(account_key, reset_epoch)[:2]
+
+    def claimed_event_ids(self, account_key: str, reset_epoch: int) -> frozenset[str]:
+        return self.event_sets(account_key, reset_epoch)[0]
+
+    def device_claims(self, account_key: str, reset_epoch: int) -> tuple[CodexDeviceUsageSnapshot, ...]:
+        return self.read_cycle(account_key, reset_epoch)[2]
+
+    def display_devices(
+        self, devices: tuple[CodexDeviceUsageSnapshot, ...],
+        claims: tuple[CodexDeviceUsageSnapshot, ...],
+    ) -> tuple[CodexDeviceUsageSnapshot, ...]:
+        # A snapshot corrected for a legacy client already includes a batch.
+        # Recover its source only while that exact snapshot is still present.
+        with self._lock:
+            originals = self._load().get("legacy_snapshots", {})
+        peers = []
+        for device in devices:
+            entry = originals.get(_device_cycle_key(device)) if isinstance(originals, dict) else None
+            if isinstance(entry, dict):
+                try:
+                    if device == _stored_device_snapshot(entry["display"]):
+                        device = _stored_device_snapshot(entry["original"])
+                except (KeyError, TypeError, ValueError):
+                    pass
+            peers.append(device)
+        return apply_device_claims(tuple(peers), claims)
+
+    def claim(
+        self, account_key: str, reset_epoch: int, event_ids: Iterable[str],
+        *, device_usage: CodexDeviceUsageSnapshot | None = None,
+    ) -> int:
         if re.fullmatch(r"[0-9a-f]{24}", account_key) is None or reset_epoch <= 0:
             raise ValueError("补登账号或额度周期无效")
         additions = {str(value) for value in event_ids if str(value)}
         if not additions:
             return 0
+        key = f"{account_key}:{reset_epoch}"
         with self._lock:
             raw = self._load()
-            claims = raw.get("claims")
-            if not isinstance(claims, dict):
-                claims = {}
-            key = f"{account_key}:{reset_epoch}"
-            existing = {value for value in claims.get(key, []) if isinstance(value, str)}
-            before = len(existing)
-            existing.update(additions)
-            claims[key] = sorted(existing)
-            payload = {"schema_version": 1, "claims": claims}
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-            try:
-                temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                temporary.replace(self.path)
-            finally:
-                if temporary.exists():
-                    temporary.unlink()
-            return len(existing) - before
+            if not raw and self.path.exists():
+                raise ValueError("补登文件为空或无法读取，已保留原文件")
+            local, batches = self._cycle(raw, key)
+            assigned = {e for batch in batches for e in batch["events"]}
+            if additions & assigned or (device_usage is not None and additions & local):
+                raise ValueError("部分记录已补登，请刷新后再试")
+            if device_usage is None:
+                additions -= local
+                raw.setdefault("claims", {})[key] = sorted(local | additions)
+            else:
+                if (
+                    device_usage.account_key != account_key
+                    or device_usage.window_resets_at != reset_epoch
+                    or device_usage.requests != len(additions)
+                    or device_usage.device_claims
+                    or not _valid_device_snapshot(device_usage, local_claim=True)
+                ):
+                    raise ValueError("设备或待归属记录不匹配，请刷新后再试")
+                batches.append({"events": sorted(additions), "usage": asdict(device_usage)})
+                raw.setdefault("device_claims", {})[key] = batches
+            self._save(raw)
+            return len(additions)
+
+    def undo_device_claim(self, expected: CodexDeviceUsageSnapshot) -> None:
+        key = f"{expected.account_key}:{expected.window_resets_at}"
+        with self._lock:
+            raw = self._load()
+            _, batches = self._cycle(raw, key)
+            if not batches or _stored_device_snapshot(batches[-1]["usage"]) != expected:
+                raise ValueError("补登记录已变化，请刷新后再试")
+            batches.pop()
+            self._save(raw)
+
+    def _save(self, payload: dict) -> None:
+        payload["schema_version"] = 2
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(self.path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -661,21 +758,19 @@ class CodexUsageClient:
                 fetched_at,
                 inferred_started_at=_inferred_account_start(codex_home, primary, fetched_at),
             )
+        claimed, assigned, device_claims = (), (), ()
+        if self._manual_attribution_store and primary.primary and primary.primary.resets_at:
+            claimed, assigned, device_claims = self._manual_attribution_store.read_cycle(
+                account.key, int(primary.primary.resets_at.timestamp())
+            )
         local = scan_local_codex_usage(
             codex_home,
             primary,
             account_key=account.key,
             account_intervals=intervals,
             now=fetched_at,
-            claimed_event_ids=(
-                self._manual_attribution_store.claimed_event_ids(
-                    account.key, int(primary.primary.resets_at.timestamp())
-                )
-                if self._manual_attribution_store is not None
-                and primary.primary is not None
-                and primary.primary.resets_at is not None
-                else ()
-            ),
+            claimed_event_ids=claimed,
+            assigned_event_ids=assigned,
         )
         return CodexUsageReport(
             account=account,
@@ -688,6 +783,7 @@ class CodexUsageClient:
             codex_home=codex_home,
             rate_limit_reset_credits=availability,
             account_tokens_warning=responses[4].get("_usage_warning"),
+            device_claims=device_claims,
         )
 
 
@@ -792,6 +888,82 @@ def _auth_modified_at(codex_home: Path, observed_at: datetime) -> datetime:
     return min(observed_at, modified)
 
 
+class _UsageTotals:
+    """Aggregate a set of events or combine saved per-device breakdowns."""
+
+    def __init__(self) -> None:
+        self.tokens = CodexTokenUsage()
+        self.models: dict[str, CodexModelUsage] = {}
+        self.reasoning: dict[str, int] = {}
+        self.fast = self.standard = 0
+        self.weight = 0.0
+        self.complete = True
+
+    def add_model(self, item: CodexModelUsage) -> None:
+        previous = self.models.get(item.model)
+        if previous is None:
+            self.models[item.model] = item
+            return
+        prices = {(b.speed, b.context): b for b in previous.api_pricing}
+        for bucket in item.api_pricing:
+            key = bucket.speed, bucket.context
+            old = prices.get(key)
+            prices[key] = bucket if old is None else replace(
+                bucket,
+                requests=old.requests + bucket.requests,
+                total_tokens=old.total_tokens + bucket.total_tokens,
+                priced_tokens=old.priced_tokens + bucket.priced_tokens,
+                reference_usd=old.reference_usd + bucket.reference_usd,
+            )
+        self.models[item.model] = CodexModelUsage(
+            model=item.model,
+            uses=previous.uses + item.uses,
+            total_tokens=previous.total_tokens + item.total_tokens,
+            input_tokens=previous.input_tokens + item.input_tokens,
+            cached_input_tokens=previous.cached_input_tokens + item.cached_input_tokens,
+            output_tokens=previous.output_tokens + item.output_tokens,
+            weighted_credits=(
+                previous.weighted_credits + item.weighted_credits
+                if previous.weighted_credits is not None and item.weighted_credits is not None else None
+            ),
+            api_pricing=tuple(prices[key] for key in sorted(prices)),
+        )
+
+    def add_event(
+        self, event: _LocalTokenEvent, model: str | None, speed: str, effort: str,
+        first_use: bool, prices: codex_pricing.PriceList,
+    ) -> None:
+        self.tokens += event.usage
+        if model is None:
+            self.complete = False
+            return
+        if first_use:
+            self.fast += int(speed in {"fast", "priority", "ultrafast"})
+            self.standard += int(speed == "default")
+            self.reasoning[effort] = self.reasoning.get(effort, 0) + 1
+        weight = _weighted_credits(model, event.usage, speed, prices)
+        self.complete &= weight is not None
+        self.weight += weight or 0
+        self.add_model(CodexModelUsage(
+            model=model, uses=int(first_use), total_tokens=event.usage.total_tokens,
+            input_tokens=event.usage.input_tokens, cached_input_tokens=event.usage.cached_input_tokens,
+            output_tokens=event.usage.output_tokens, weighted_credits=weight,
+            api_pricing=(_api_pricing_for_event(model, event, speed, prices),),
+        ))
+
+    def details(self) -> _UsageDetails:
+        return _UsageDetails(
+            model_usage=tuple(sorted(self.models.values(), key=lambda m: (-m.uses, -m.total_tokens, m.model.casefold()))),
+            reasoning_usage=tuple(
+                CodexReasoningUsage(effort, uses) for effort, uses in sorted(
+                    self.reasoning.items(), key=lambda x: (-x[1], _reasoning_effort_sort_key(x[0]))
+                )[:20]
+            ),
+            fast_uses=self.fast, standard_uses=self.standard,
+            weighted_credits=self.weight, weighted_complete=self.complete,
+        )
+
+
 def scan_local_codex_usage(
     codex_home: Path,
     rate_limit: CodexRateLimit,
@@ -800,6 +972,7 @@ def scan_local_codex_usage(
     account_intervals: Iterable[CodexAccountInterval] = (),
     now: datetime | None = None,
     claimed_event_ids: Iterable[str] = (),
+    assigned_event_ids: Iterable[str] = (),
 ) -> LocalCodexUsage:
     """Sum local token events attributable to an account's current quota window.
 
@@ -819,15 +992,10 @@ def scan_local_codex_usage(
     )
     intervals = tuple(account_intervals)
     claimed = frozenset(claimed_event_ids)
-    total = CodexTokenUsage()
-    pending = CodexTokenUsage()
+    assigned = frozenset(assigned_event_ids)
+    local = _UsageTotals()
+    pending = _UsageTotals()
     anomalies = CodexTokenUsage()
-    model_totals: dict[str, dict[str, Any]] = {}
-    reasoning_totals: dict[str, int] = {}
-    weighted_total = 0.0
-    weighted_complete = True
-    fast_uses = 0
-    standard_uses = 0
     observations: list[tuple[datetime, float]] = []
     scanned = 0
     skipped = 0
@@ -849,7 +1017,7 @@ def scan_local_codex_usage(
         current_reasoning_effort: str | None = None
         current_turn_speed = "unknown"
         current_turn_reasoning_effort = "unknown"
-        current_model_use_counted = False
+        counted: set[_UsageTotals] = set()
         previous_cumulative_total: int | None = None
         with stream:
             for line in stream:
@@ -871,7 +1039,7 @@ def scan_local_codex_usage(
                     current_turn_reasoning_effort = (
                         turn_reasoning_effort or current_reasoning_effort or "unknown"
                     )
-                    current_model_use_counted = False
+                    counted.clear()
                     continue
                 event = _local_token_event(raw, end, turn_id=current_turn_id)
                 if event is None:
@@ -890,6 +1058,7 @@ def scan_local_codex_usage(
                     or event.timestamp >= window.resets_at
                     or first_occurrence.get(event.fingerprint) != event.timestamp
                     or event.fingerprint in processed_events
+                    or event.fingerprint in assigned
                 ):
                     continue
                 processed_events.add(event.fingerprint)
@@ -900,11 +1069,15 @@ def scan_local_codex_usage(
                     account_key,
                     intervals,
                 )
-                if attribution != "current" and event.fingerprint not in claimed:
-                    pending += event.usage
+                group = pending if attribution != "current" and event.fingerprint not in claimed else local
+                group.add_event(
+                    event, current_model, current_turn_speed, current_turn_reasoning_effort,
+                    group not in counted, prices,
+                )
+                counted.add(group)
+                if group is pending:
                     pending_event_ids.append(event.fingerprint)
                     continue
-                total += event.usage
                 if anomalous:
                     anomalies += event.usage
                 if (
@@ -914,91 +1087,22 @@ def scan_local_codex_usage(
                     and abs(event.reset_epoch - reset_epoch) <= 10
                 ):
                     observations.append((event.timestamp, event.used_percent))
-                if current_model is not None:
-                    counters = model_totals.setdefault(
-                        current_model,
-                        {
-                            "uses": 0,
-                            "total": 0,
-                            "input": 0,
-                            "cached": 0,
-                            "output": 0,
-                            "weighted": 0.0,
-                            "complete": True,
-                            "api_pricing": {},
-                        },
-                    )
-                    if not current_model_use_counted:
-                        counters["uses"] = int(counters["uses"]) + 1
-                        if current_turn_speed in {"fast", "priority", "ultrafast"}:
-                            fast_uses += 1
-                        elif current_turn_speed == "default":
-                            standard_uses += 1
-                        reasoning_totals[current_turn_reasoning_effort] = (
-                            reasoning_totals.get(current_turn_reasoning_effort, 0) + 1
-                        )
-                        current_model_use_counted = True
-                    counters["total"] = int(counters["total"]) + event.usage.total_tokens
-                    counters["input"] = int(counters["input"]) + event.usage.input_tokens
-                    counters["cached"] = int(counters["cached"]) + event.usage.cached_input_tokens
-                    counters["output"] = int(counters["output"]) + event.usage.output_tokens
-                    pricing = _api_pricing_for_event(current_model, event, current_turn_speed, prices)
-                    key = (pricing.speed, pricing.context)
-                    previous = counters["api_pricing"].get(key)
-                    counters["api_pricing"][key] = pricing if previous is None else CodexApiPricingBucket(
-                        speed=pricing.speed,
-                        context=pricing.context,
-                        requests=previous.requests + pricing.requests,
-                        total_tokens=previous.total_tokens + pricing.total_tokens,
-                        priced_tokens=previous.priced_tokens + pricing.priced_tokens,
-                        reference_usd=previous.reference_usd + pricing.reference_usd,
-                    )
-                    weighted = _weighted_credits(current_model, event.usage, current_turn_speed, prices)
-                    if weighted is None:
-                        weighted_complete = False
-                        counters["complete"] = False
-                    else:
-                        weighted_total += weighted
-                        counters["weighted"] = float(counters["weighted"]) + weighted
-                else:
-                    weighted_complete = False
     observations.sort(key=lambda item: item[0])
     observed_start = observations[0][1] if observations else None
     observed_end = window.used_percent if observations else None
-    models = tuple(
-        CodexModelUsage(
-            model=model,
-            uses=int(values["uses"]),
-            total_tokens=int(values["total"]),
-            input_tokens=int(values["input"]),
-            cached_input_tokens=int(values["cached"]),
-            output_tokens=int(values["output"]),
-            weighted_credits=(float(values["weighted"]) if values["complete"] else None),
-            api_pricing=tuple(sorted(values["api_pricing"].values(), key=lambda item: (item.speed, item.context))),
-        )
-        for model, values in sorted(
-            model_totals.items(),
-            key=lambda item: (-int(item[1]["uses"]), -int(item[1]["total"]), item[0].casefold()),
-        )
-    )
-    reasoning_usage = tuple(
-        CodexReasoningUsage(effort=effort, uses=uses)
-        for effort, uses in sorted(
-            reasoning_totals.items(),
-            key=lambda item: (-item[1], _reasoning_effort_sort_key(item[0])),
-        )[:20]
-    )
+    details = local.details()
     return LocalCodexUsage(
-        tokens=total,
-        model_usage=models,
-        reasoning_usage=reasoning_usage,
-        weighted_credits=weighted_total,
-        weighted_complete=weighted_complete and skipped == 0,
-        pending_tokens=pending,
+        tokens=local.tokens,
+        model_usage=details.model_usage,
+        reasoning_usage=details.reasoning_usage,
+        weighted_credits=details.weighted_credits,
+        weighted_complete=details.weighted_complete and skipped == 0,
+        pending_tokens=pending.tokens,
+        pending_details=pending.details(),
         anomaly_tokens=anomalies,
         duplicate_events=duplicates,
-        fast_uses=fast_uses,
-        standard_uses=standard_uses,
+        fast_uses=details.fast_uses,
+        standard_uses=details.standard_uses,
         observed_start_used_percent=observed_start,
         observed_end_used_percent=observed_end,
         files_scanned=scanned,
@@ -1214,6 +1318,9 @@ class CodexUsageHistoryStore:
                 has_credits=False,
                 unlimited_credits=False,
             )
+            claimed, assigned = CodexManualAttributionStore(
+                codex_manual_attribution_path(self.path)
+            ).event_sets(report.account.key, int(reset.timestamp()))
             local_usage = scan_local_codex_usage(
                 report.codex_home,
                 historical_limit,
@@ -1222,9 +1329,8 @@ class CodexUsageHistoryStore:
                     codex_account_observation_path(self.path)
                 ).load(),
                 now=report.fetched_at,
-                claimed_event_ids=CodexManualAttributionStore(
-                    codex_manual_attribution_path(self.path)
-                ).claimed_event_ids(report.account.key, int(reset.timestamp())),
+                claimed_event_ids=claimed,
+                assigned_event_ids=assigned,
             )
             local = local_usage.tokens
             if local.total_tokens <= 0 and snapshot.local_tokens > 0:
@@ -1304,6 +1410,8 @@ class CodexDeviceUsageSnapshot:
     pending_tokens: int = 0
     anomaly_tokens: int = 0
     credit_summary: CodexCreditSummary | None = None
+    # Only the sender's own adjustments. Never include adjustments received from peers.
+    device_claims: tuple[CodexDeviceUsageSnapshot, ...] = ()
 
     @property
     def tokens(self) -> CodexTokenUsage:
@@ -1340,6 +1448,12 @@ class CodexDeviceUsageSnapshot:
             account_key=report.account.key,
             device_id=normalized_device_id,
             device_label=normalized_label[:40],
+            device_claims=apply_device_claims((), tuple(
+                claim for claim in report.device_claims
+                if claim.account_key == report.account.key
+                and claim.window_resets_at == int(window.resets_at.timestamp())
+                and claim.device_id != normalized_device_id
+            )),
             window_resets_at=int(window.resets_at.timestamp()),
             window_duration_minutes=window.window_duration_minutes,
             updated_at=report.fetched_at.isoformat(),
@@ -1370,6 +1484,78 @@ class CodexDeviceUsageSnapshot:
         )
 
 
+def pending_device_usage(
+    report: CodexUsageReport, device: CodexDeviceUsageSnapshot,
+) -> CodexDeviceUsageSnapshot:
+    """Capture only the pending events shown at confirmation, without peer quota data."""
+    window = report.primary_limit.primary
+    if (
+        not window or not window.resets_at
+        or device.account_key != report.account.key
+        or abs(device.window_resets_at - window.resets_at.timestamp()) > 10
+    ):
+        raise ValueError("设备不属于当前账号和额度周期")
+    local = report.local_usage
+    details = local.pending_details
+    return CodexDeviceUsageSnapshot(
+        account_key=report.account.key,
+        device_id=device.device_id,
+        device_label=device.device_label,
+        window_resets_at=int(window.resets_at.timestamp()),
+        window_duration_minutes=window.window_duration_minutes,
+        updated_at=report.fetched_at.isoformat(),
+        **asdict(local.pending_tokens),
+        model_usage=details.model_usage,
+        reasoning_usage=details.reasoning_usage,
+        fast_uses=details.fast_uses,
+        standard_uses=details.standard_uses,
+        weighted_credits=details.weighted_credits,
+        weighted_complete=details.weighted_complete,
+        weight_version=local.weight_version,
+        scan_status="matched",
+    )
+
+
+def apply_device_claims(
+    devices: tuple[CodexDeviceUsageSnapshot, ...],
+    claims: tuple[CodexDeviceUsageSnapshot, ...],
+) -> tuple[CodexDeviceUsageSnapshot, ...]:
+    """Build display rows from raw peer snapshots. Never write these back to LAN history."""
+    if not claims:
+        return devices
+    rows = {d.device_id: d for d in devices}
+    for claim in claims:
+        peer = rows.get(claim.device_id)
+        if peer is None:
+            rows[claim.device_id] = claim
+            continue
+        totals = _UsageTotals()
+        for part in (peer, claim):
+            for model in part.model_usage:
+                totals.add_model(model)
+            for reason in part.reasoning_usage:
+                totals.reasoning[reason.effort] = totals.reasoning.get(reason.effort, 0) + reason.uses
+        details = totals.details()
+        same_version = peer.weight_version == claim.weight_version
+        rows[claim.device_id] = replace(
+            peer,
+            **asdict(peer.tokens + claim.tokens),
+            model_usage=details.model_usage,
+            reasoning_usage=details.reasoning_usage,
+            fast_uses=peer.fast_uses + claim.fast_uses,
+            standard_uses=peer.standard_uses + claim.standard_uses,
+            weighted_credits=(
+                peer.weighted_credits + claim.weighted_credits
+                if same_version and peer.weighted_credits is not None and claim.weighted_credits is not None
+                else None
+            ),
+            weighted_complete=same_version and peer.weighted_complete and claim.weighted_complete,
+            weight_version=peer.weight_version if same_version else None,
+            scan_status="matched",
+        )
+    return tuple(rows.values())
+
+
 def is_codex_unstarted_device_cycle(snapshot: CodexDeviceUsageSnapshot) -> bool:
     """Recognize an empty window whose reset moves forward with each observation."""
     updated = _timestamp(snapshot.updated_at)
@@ -1380,6 +1566,7 @@ def is_codex_unstarted_device_cycle(snapshot: CodexDeviceUsageSnapshot) -> bool:
         or snapshot.account_used_percent != 0
         or snapshot.total_tokens != 0
         or snapshot.requests != 0
+        or snapshot.device_claims
         or snapshot.pending_tokens != 0
         or snapshot.anomaly_tokens != 0
     ):
@@ -1418,6 +1605,14 @@ class CodexDeviceUsageStore:
         if not _valid_device_snapshot(snapshot):
             raise ValueError("Codex 设备用量快照无效")
         previous = self._load_all()
+        # A delayed UDP response must not bring back a withdrawn correction.
+        if any(
+            old.device_id == snapshot.device_id and old.account_key == snapshot.account_key
+            and abs(old.window_resets_at - snapshot.window_resets_at) <= 10
+            and _timestamp(old.updated_at) > _timestamp(snapshot.updated_at)
+            for old in previous
+        ):
+            return
         replace_idle: CodexDeviceUsageSnapshot | None = None
         if is_codex_unstarted_device_cycle(snapshot):
             idle = [
@@ -1493,20 +1688,26 @@ class CodexDeviceUsageStore:
             if not isinstance(value, dict):
                 continue
             try:
-                normalized = dict(value)
-                normalized["model_usage"] = _parse_model_usage(
-                    normalized.get("model_usage")
-                )
-                normalized["reasoning_usage"] = _parse_reasoning_usage(
-                    normalized.get("reasoning_usage")
-                )
-                normalized["credit_summary"] = _stored_credit_summary(normalized.get("credit_summary"))
-                snapshot = CodexDeviceUsageSnapshot(**normalized)
+                snapshot = _stored_device_snapshot(value)
             except (TypeError, ValueError):
                 continue
             if _valid_device_snapshot(snapshot):
                 snapshots.append(snapshot)
         return snapshots
+
+
+def _stored_device_snapshot(value: dict) -> CodexDeviceUsageSnapshot:
+    normalized = dict(value)
+    claims = normalized.pop("device_claims", [])
+    if not isinstance(claims, list) or any(
+        not isinstance(c, dict) or c.get("device_claims") for c in claims
+    ):
+        raise ValueError("设备补登记录无效")
+    normalized["device_claims"] = tuple(_stored_device_snapshot(c) for c in claims)
+    normalized["model_usage"] = _parse_model_usage(normalized.get("model_usage"))
+    normalized["reasoning_usage"] = _parse_reasoning_usage(normalized.get("reasoning_usage"))
+    normalized["credit_summary"] = _stored_credit_summary(normalized.get("credit_summary"))
+    return CodexDeviceUsageSnapshot(**normalized)
 
 
 def codex_device_usage_path(account_history_path: Path) -> Path:
@@ -1534,7 +1735,17 @@ def _device_cycle_key(snapshot: CodexDeviceUsageSnapshot) -> str:
     return f"{snapshot.account_key}:{snapshot.window_resets_at}:{snapshot.device_id}"
 
 
-def _valid_device_snapshot(snapshot: CodexDeviceUsageSnapshot) -> bool:
+def _valid_device_snapshot(snapshot: CodexDeviceUsageSnapshot, *, local_claim: bool = False) -> bool:
+    if snapshot.device_claims:
+        seen = {snapshot.device_id}
+        for claim in snapshot.device_claims:
+            if (
+                claim.device_id in seen or claim.account_key != snapshot.account_key
+                or claim.window_resets_at != snapshot.window_resets_at
+                or claim.device_claims or not _valid_device_snapshot(claim, local_claim=True)
+            ):
+                return False
+            seen.add(claim.device_id)
     if not re.fullmatch(r"[0-9a-f]{24}", snapshot.account_key):
         return False
     if not snapshot.device_id or len(snapshot.device_id) > 64:
@@ -1602,7 +1813,7 @@ def _valid_device_snapshot(snapshot: CodexDeviceUsageSnapshot) -> bool:
         )
         and snapshot.scan_status
         in {"unknown", "matched", "no_matching_events", "unreadable_files", "no_session_files"}
-        and len(snapshot.model_usage) <= 20
+        and (local_claim or len(snapshot.model_usage) <= 20)
         and snapshot.model_usage == _parse_model_usage(snapshot.model_usage)
         and snapshot.reasoning_usage == _parse_reasoning_usage(snapshot.reasoning_usage)
     )
@@ -2800,6 +3011,8 @@ __all__ = [
     "CodexWeightEstimate",
     "DailyTokenUsage",
     "LocalCodexUsage",
+    "apply_device_claims",
+    "pending_device_usage",
     "breakdown_codex_device_weight",
     "codex_model_api_rates",
     "discover_codex_executable",

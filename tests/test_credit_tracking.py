@@ -111,6 +111,7 @@ def test_credit_dialog_merges_only_assigned_devices(qtbot, tmp_path, monkeypatch
     assert "24.5 Credits" in dialog.credit_spend_label.text()
     dialog.credit_usage_button.click()
     details = dialog._credit_dialog
+    qtbot.addWidget(details)
     assert details.tree.topLevelItemCount() == 2
     monkeypatch.setattr(QInputDialog, "getText", lambda *args, **kwargs: ("小明", True))
     for name in ("Home", "Office"):

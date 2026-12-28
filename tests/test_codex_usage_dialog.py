@@ -1373,3 +1373,83 @@ def test_expiry_reference_survives_partial_read_without_changing_balance(tmp_pat
     assert "暂未查到" in dialog.reset_status_detail_label.text()
     dialog._show_report(report)
     assert "参考" not in dialog.reset_status_detail_label.text()
+
+
+def test_claim_peer_selection_confirmation_and_undo(qtbot, tmp_path, monkeypatch):
+    report = _report(tmp_path)
+    report = replace(report, local_usage=replace(report.local_usage, pending_event_ids=("event",)))
+    path = tmp_path / "history.json"
+    peers = CodexDeviceUsageStore(codex_device_usage_path(path))
+    remote = CodexDeviceUsageSnapshot.from_report(report, device_id="peer", device_label="办公电脑")
+    peers.save(remote)
+    peers.save(replace(remote, device_id="local", device_label="家用电脑"))
+    peers.save(replace(remote, device_id="another", account_key="b" * 24))
+    peers.save(replace(remote, device_id="old", window_resets_at=remote.window_resets_at - 100))
+    dialog = CodexUsageDialog(path, auto_refresh=False, device_id="local", device_label="家用电脑")
+    qtbot.addWidget(dialog)
+    dialog._live_report = report
+    dialog._show_report(report)
+    selector = dialog.claim_device_selector
+    assert selector.count() == 2 and selector.currentText() == "家用电脑（本机）"
+    selector.setCurrentIndex(1)
+    assert selector.currentText() == "办公电脑"
+    refreshed = []
+    monkeypatch.setattr(dialog, "refresh_usage", lambda: refreshed.append(True))
+    messages = []
+
+    def answer(parent, title, text, *args):
+        messages.append(text)
+        return QMessageBox.StandardButton.No if len(messages) == 1 else QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    dialog.claim_pending_button.click()
+    assert not refreshed
+    assert "办公电脑" in messages[0] and "250" in messages[0] and "跨设备" in messages[0]
+    dialog.claim_pending_button.click()
+    assert refreshed == [True]
+    after = replace(report, local_usage=replace(
+        report.local_usage, pending_event_ids=(), pending_tokens=CodexTokenUsage(),
+    ))
+    dialog._live_report = after
+    dialog._show_report(after)
+    assert "3,250 Token" in dialog.all_devices_total_label.text()
+    assert any("办公电脑" in d.label and d.tokens.total_tokens == 1750 for d in dialog._model_detail_devices)
+    assert "250 Token" in dialog.undo_claim_button.text()
+    assert selector.isHidden()
+    snapshot = CodexUsageHistoryStore(path).save_report(after)
+    dialog._show_snapshot(snapshot)
+    assert "3,250 Token" in dialog.all_devices_total_label.text()
+    assert dialog.undo_claim_button.isHidden() and selector.isHidden()
+    dialog._show_report(after)
+    dialog.undo_claim_button.click()
+    assert refreshed == [True, True]
+    dialog._show_report(report)
+    assert "3,000 Token" in dialog.all_devices_total_label.text()
+    assert dialog.undo_claim_button.isHidden()
+    assert peers.load(account_key=report.account.key, window_resets_at=remote.window_resets_at,
+                      exclude_device_id="local") == (remote,)
+
+
+def test_received_claim_affects_local_display_but_never_outgoing_usage(qtbot, tmp_path):
+    path = tmp_path / "history.json"
+    report = _report(tmp_path)
+    local = CodexDeviceUsageSnapshot.from_report(report, device_id="local", device_label="Local")
+    remote = replace(local, device_id="sender", device_label="Sender", device_claims=(local,))
+    store = CodexDeviceUsageStore(codex_device_usage_path(path))
+    store.save(remote)
+    history = CodexUsageHistoryStore(path).save_report(report)
+    dialog = CodexUsageDialog(path, auto_refresh=False, device_id="local", device_label="Local")
+    qtbot.addWidget(dialog)
+    for show, payload in [(dialog._show_snapshot, history), (dialog._show_report, report)]:
+        show(payload)
+        assert dialog.local_total_label.text() == "Token  3,000"
+        assert "收到补登 1,500" in dialog.local_attribution_label.text()
+        assert "4,500 Token" in dialog.all_devices_total_label.text()
+        assert dialog.device_ranking_list.count() == 2
+        assert dialog._model_detail_devices[0].tokens.total_tokens == 3000
+    assert report.local_usage.tokens.total_tokens == 1500
+    assert CodexUsageHistoryStore(path).load()[0].local_tokens == 1500
+    store.save(replace(remote, device_claims=(), updated_at=datetime.now(UTC).isoformat()))
+    dialog._show_report(report)
+    assert dialog.local_total_label.text() == "Token  1,500"
+    assert "3,000 Token" in dialog.all_devices_total_label.text()

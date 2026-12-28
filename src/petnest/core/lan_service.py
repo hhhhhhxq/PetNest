@@ -963,12 +963,16 @@ class LanInteractionService(QObject):
         if peer is None or not peer.ip_address or not peer.port:
             self.error.emit("同步目标设备已离线")
             return False
-        packet = LanPacketCodec.codex_usage_sync(
-            kind="codex_usage_sync_response" if response else "codex_usage_sync_request",
-            request_id=request_id,
-            target_device_id=target_device_id,
-            snapshot=snapshot,
-        )
+        try:
+            packet = LanPacketCodec.codex_usage_sync(
+                kind="codex_usage_sync_response" if response else "codex_usage_sync_request",
+                request_id=request_id,
+                target_device_id=target_device_id,
+                snapshot=snapshot,
+            )
+        except LanProtocolError as error:
+            self.error.emit(str(error))
+            return False
         return self._send_packet(packet, QHostAddress(peer.ip_address), peer.port)
 
     def _send_packet(self, packet: dict[str, object], address: QHostAddress, port: int) -> bool:
