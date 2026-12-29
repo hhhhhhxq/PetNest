@@ -126,6 +126,7 @@ from petnest.ui.animation_editor_page import AnimationSaveResult
 from petnest.ui.settings_dialog import SettingsDialog
 from petnest.ui.lan_interaction_dialog import LanInteractionDialog
 from petnest.ui.spritesheet_import_dialog import SpriteSheetImportDialog
+from petnest.ui.tibo_updates_dialog import TiboUpdatesDialog
 from petnest.ui.tray_icon import PetTrayIcon
 from petnest.ui.work_countdown import WorkCountdownWindow
 from petnest.ui.work_finish_import_dialog import WorkFinishImportDialog
@@ -369,6 +370,7 @@ class PetNest:
         self._settings_center_dialog: SettingsDialog | None = None
         self._pet_action_exchange_dialog: PetActionExchangeDialog | None = None
         self._codex_usage_dialog: CodexUsageDialog | None = None
+        self._tibo_updates_dialog: TiboUpdatesDialog | None = None
         self._codex_usage_history_path = self.settings_manager.path.parent / "codex-usage-history.json"
         self._codex_account_observations = CodexAccountObservationStore(
             codex_account_observation_path(self._codex_usage_history_path)
@@ -664,6 +666,7 @@ class PetNest:
                 on_settings=self.show_settings_dialog,
                 on_codex_usage=self.show_codex_usage_dialog,
                 codex_usage_unlocked=self.settings.codex_usage_unlocked,
+                on_tibo_updates=self.show_tibo_updates_dialog,
                 on_lan_interactions=self.show_lan_interaction_dialog,
                 on_toggle_always_on_top=self._toggle_context_always_on_top,
                 on_toggle_click_through=self._toggle_click_through,
@@ -1195,6 +1198,24 @@ class PetNest:
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+
+    def show_tibo_updates_dialog(self) -> None:
+        """从托盘打开或激活独立的 Tibo 动态窗口。"""
+        dialog = self._tibo_updates_dialog
+        if dialog is None:
+            dialog = TiboUpdatesDialog(self.settings_manager.path.parent / "tibo-updates.json", self.window)
+            self._tibo_updates_dialog = dialog
+            dialog.destroyed.connect(lambda *_args: self._clear_tibo_updates_dialog(dialog))
+        if dialog.isMinimized():
+            dialog.showNormal()
+        else:
+            dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _clear_tibo_updates_dialog(self, dialog: TiboUpdatesDialog) -> None:
+        if self._tibo_updates_dialog is dialog:
+            self._tibo_updates_dialog = None
 
     def _unlock_codex_usage(self) -> None:
         """永久解锁 Codex 用量入口，并立即刷新当前托盘菜单。"""
@@ -2139,6 +2160,8 @@ class PetNest:
             self._run_shutdown_step("隐藏托盘图标", self.tray.hide)
         if self._codex_usage_dialog is not None:
             self._run_shutdown_step("关闭 Codex 用量窗口", self._codex_usage_dialog.close)
+        if self._tibo_updates_dialog is not None:
+            self._run_shutdown_step("关闭 Tibo 动态窗口", self._tibo_updates_dialog.close)
         self._run_shutdown_step("清理 Codex 联动状态", self.codex_link.clear)
         self._run_shutdown_step("隐藏 Codex 状态气泡", self.window.clear_codex_status)
         self._run_shutdown_step("隐藏防火墙提醒", self.window.clear_lan_firewall_notice)

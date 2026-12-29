@@ -963,6 +963,45 @@ def test_codex_usage_reopening_reuses_existing_window(qtbot, tmp_path, monkeypat
         application.shutdown()
 
 
+def test_tibo_tray_opens_one_reusable_window_without_codex(qtbot, tmp_path, monkeypatch) -> None:
+    created = []
+
+    class UpdatesDialog(QDialog):
+        def __init__(self, cache_path, parent):
+            super().__init__(parent, Qt.WindowType.Window)
+            created.append(cache_path)
+
+    monkeypatch.setattr("petnest.app.TiboUpdatesDialog", UpdatesDialog)
+    create_sample_pet(tmp_path / "pets" / "sample_pet")
+    application = PetNest(
+        pets_root=tmp_path / "pets",
+        settings_manager=SettingsManager(tmp_path / "settings.json"),
+        enable_tray=True,
+    )
+    qtbot.addWidget(application.window)
+    try:
+        assert not created
+        assert application.tray is not None
+        action = application.tray.tibo_updates_action
+        assert action.isVisible()
+        action.trigger()
+        dialog = application._tibo_updates_dialog
+        assert dialog is not None and dialog.isVisible()
+        assert dialog.parentWidget() is application.window
+        dialog.showMinimized()
+        action.trigger()
+        assert not dialog.isMinimized()
+        dialog.close()
+        action.trigger()
+        assert application._tibo_updates_dialog is dialog and dialog.isVisible()
+        assert created == [tmp_path / "tibo-updates.json"]
+        assert application._codex_usage_dialog is None
+        assert not application.settings.codex_usage_unlocked
+    finally:
+        application.shutdown()
+    assert not dialog.isVisible()
+
+
 def test_unlocking_codex_usage_persists_and_shows_tray_action(
     qtbot: pytest.QtBot, tmp_path: Path
 ) -> None:

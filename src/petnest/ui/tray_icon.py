@@ -63,6 +63,7 @@ class PetTrayIcon(QSystemTrayIcon):
         on_settings: Callable[[], object] | None = None,
         on_codex_usage: Callable[[], object] | None = None,
         codex_usage_unlocked: bool = False,
+        on_tibo_updates: Callable[[], object] | None = None,
         on_lan_interactions: Callable[[], object] | None = None,
         on_toggle_always_on_top: Callable[[bool], object] | None = None,
         on_toggle_click_through: Callable[[bool], object] | None = None,
@@ -119,6 +120,11 @@ class PetTrayIcon(QSystemTrayIcon):
         self.refresh_pets_action = QAction("刷新宠物列表", self.menu)
         self.settings_action = QAction("设置…", self.menu)
         self.codex_usage_action = QAction("Codex 用量…", self.menu)
+        self.tibo_updates_action = QAction("Tibo 动态…", self.menu)
+        if on_tibo_updates is not None:
+            self.tibo_updates_action.triggered.connect(on_tibo_updates)
+        else:
+            self.tibo_updates_action.setVisible(False)
         self.lan_interactions_action = QAction("互动…", self.menu)
         self.toggle_visibility_action.triggered.connect(self._toggle_visibility)
         self.toggle_pause_action.triggered.connect(self._toggle_pause)
@@ -157,6 +163,7 @@ class PetTrayIcon(QSystemTrayIcon):
         self.menu.addAction(self.settings_action)
         self.menu.addAction(self.codex_usage_action)
         self.set_codex_usage_unlocked(codex_usage_unlocked)
+        self.menu.addAction(self.tibo_updates_action)
         self.menu.addSeparator()
         self.menu.addAction(self.quit_action)
         self.menu.aboutToShow.connect(self.sync_visibility_action)

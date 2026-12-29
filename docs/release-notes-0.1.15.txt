@@ -1,0 +1,13 @@
+## Tibo 动态
+
+在托盘菜单中点击「Tibo 动态…」，即可查看 @thsottiaux 的公开 X 帖子和回复，无需解锁「Codex 用量」。默认展开原文和已有的中文翻译，不按话题筛选，也不判断额度是否重置。支持关键词搜索、翻页和跳转 X 原帖。
+
+首次打开时先显示近期动态，再分批加载历史。按帖子编号去重，已收录的内容会保存在本机，离线时也能查看。公开来源可能有延迟、遗漏或译文缺失。帖子时间采用北京时间，窗口顶部另有美西时钟。
+
+数据来自 [codex-reset.com](https://codex-reset.com/)、[Codex Reset News](https://www.codexreset-news.com/tibo) 和 [Codex 雷达站](https://codexradar.com/#tibo)。
+
+## 更新方式
+
+本次提供 Windows x64 安装包和 Apple 芯片 Mac 的 arm64 更新包。macOS 安装包使用本地签名，未经 Apple 公证。
+
+已开启自动更新的安装包版会在后台检查更新，也可在「设置 → 应用与更新」中手动检查。

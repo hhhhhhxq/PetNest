@@ -17,8 +17,8 @@
 
 1. `PetNest-Setup-<version>.exe`
 2. `app-update.json`
-3. `PetNest-macOS-x64-<version>.zip`
-4. `app-update-macos.json`
+3. `PetNest-macOS-arm64-<version>.zip`
+4. `app-update-macos-arm64.json`
 
 示例（版本号应与安装器的 `AppVersion` 一致）：
 
@@ -36,7 +36,7 @@
 }
 ```
 
-客户端只接受 HTTPS 的 GitHub Release 地址、严格的新版本号、最大 512 MiB 的压缩包和 64 位 SHA-256。Windows 保留 `app-update.json` 兼容旧版本，macOS 使用 `app-update-macos.json`。
+客户端只接受 HTTPS 的 GitHub Release 地址、严格的新版本号、最大 512 MiB 的压缩包和 64 位 SHA-256。Windows 保留 `app-update.json` 兼容旧版本，Apple 芯片 Mac 使用 `app-update-macos-arm64.json`。
 
 ## Windows 构建
 
@@ -66,4 +66,4 @@ python tools/create_app_update_manifest.py `
 
 ## macOS 构建
 
-`./build_macos.sh` 会生成 ad-hoc 签名的 `dist/PetNest.app` 和可上传 Release 的 `dist/release/PetNest-macOS-x64-<version>.zip`。当前构建机没有 Apple Developer 证书，因此该产物未公证；第一次安装仍可能需要在系统“隐私与安全性”中确认打开。应用内更新会校验 Release 摘要以及 ZIP 内 `.app` 的代码签名后再替换。
+正式版仅面向 Apple 芯片 Mac。使用 arm64 Python 运行 `./build_macos.sh` 会生成 ad-hoc 签名的 `dist/PetNest.app` 和可上传 Release 的 `dist/release/PetNest-macOS-arm64-<version>.zip`。当前构建机没有 Apple Developer 证书，因此该产物未公证；第一次安装仍可能需要在系统“隐私与安全性”中确认打开。应用内更新会校验 Release 摘要以及 ZIP 内 `.app` 的代码签名后再替换。

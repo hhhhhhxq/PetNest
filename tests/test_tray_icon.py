@@ -62,6 +62,23 @@ def test_tray_omits_cursor_style_and_manual_resource_update_entries(qtbot, tmp_p
     assert not hasattr(tray, "resource_update_action")
 
 
+def test_tibo_updates_is_a_separate_tray_action_independent_of_codex_unlock(qtbot, tmp_path: Path) -> None:
+    window = PetWindow(_package(tmp_path))
+    qtbot.addWidget(window)
+    calls = []
+    tray = PetTrayIcon(window, on_tibo_updates=lambda: calls.append("tibo"))
+
+    actions = tray.menu.actions()
+    assert actions[actions.index(tray.codex_usage_action) + 1] is tray.tibo_updates_action
+    assert tray.tibo_updates_action.text() == "Tibo 动态…"
+    assert not tray.codex_usage_action.isVisible()
+    assert tray.tibo_updates_action.isVisible()
+    tray.tibo_updates_action.trigger()
+    assert calls == ["tibo"]
+    tray.set_codex_usage_unlocked(True)
+    assert tray.tibo_updates_action.isVisible()
+
+
 def test_macos_quit_action_owns_the_native_quit_role(qtbot, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("petnest.ui.tray_icon.sys.platform", "darwin")
     window = PetWindow(_package(tmp_path))

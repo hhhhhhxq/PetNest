@@ -39,6 +39,7 @@ jobs:
           tests/test_installer_script.py tests/test_installer_firewall.py
           tests/test_app_update.py tests/test_create_app_update_manifest.py
           tests/test_startup_diagnostics.py tests/test_startup_host.py
+          tests/test_tibo_updates.py tests/test_tibo_updates_dialog.py
       - name: Build application and installer
         shell: cmd
         run: call build_windows.bat

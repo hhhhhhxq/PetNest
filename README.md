@@ -12,6 +12,7 @@ PetNest 是一个基于 Python 3.12+ 与 PySide6 的跨平台轻量桌面宠物�
 - 宠物包自动校验、扫描、切换与重新加载；随项目提供 Pillow 生成的 `sample_pet`。
 - 系统托盘提供显示/隐藏、暂停、切换宠物、宠物与动作交换中心、逐动作时长编辑、重新加载、设置和退出；旧的精灵图/下班动画入口仍保留兼容。
 - Codex 用量面板可读取当前 ChatGPT/Codex 账号的滚动周额度、账号 Token 汇总，并统计当前电脑在本额度周期内的 Token。
+- 托盘「Tibo 动态…」可独立查看和搜索 @thsottiaux 的 X 公开帖子与回复。
 - 附近设备可私聊、进入普通局域网群聊，或自行加入固定的“局域网预警组”；预警组支持聊天和带全屏红色闪烁的危险预警，会话记录不落盘。
 - 鼠标样式可在 Windows 和 macOS 替换主题包含的普通箭头、文本、忙碌、移动及缩放光标；macOS 通过 WindowServer 光标注册表原生替换，并在关闭功能或退出时恢复此前的系统样式。
 - macOS 原生光标实现参考 [Mousecape](https://github.com/alexzielenski/Mousecape) 的公开架构，依赖未公开的 WindowServer 接口；当前已在 macOS 15.7.7 验证，系统升级后仍需重新做替换与恢复测试。
@@ -96,8 +97,15 @@ python -m petnest --check
 | 平台 | 安装包 | 清单 |
 | --- | --- | --- |
 | Windows x64 | `dist/installer/PetNest-Setup-<版本>.exe` | `app-update.json` |
-| macOS Intel | `dist/release/PetNest-macOS-x64-<版本>.zip` | `app-update-macos.json` |
 | macOS Apple Silicon | `dist/release/PetNest-macOS-arm64-<版本>.zip` | `app-update-macos-arm64.json` |
+
+## Tibo 动态
+
+在托盘选择「Tibo 动态…」即可查看，无需解锁「Codex 用量」或登录 X。窗口按发布时间倒序列出收录的帖子和回复，每页 6 条，默认展开原文和来源提供的中文翻译。顶部显示美西时间，帖子和获取时间使用北京时间。可以搜索原文或译文、跳页、点击「Tibo X」查看原帖和多媒体，也可以从「更多历史」打开[按天整理的公开档案](https://tiboreset.com/zh/X-posts)。
+
+数据来自 [codex-reset.com](https://codex-reset.com/)、[Codex 雷达站](https://codexradar.com/#tibo) 和 [Codex Reset News 的历史接口](https://www.codexreset-news.com/developers?lang=zh)。PetNest 按 X 帖子编号合并去重，不按主题筛选，也不判断额度是否重置。公开来源可能有延迟、遗漏或译文缺失，窗口中的条数仅代表本机已收录的记录。
+
+首次打开时先显示近期动态，再分批加载历史。记录保存在用户设置目录的 `tibo-updates.json`。重新打开时，距离上次成功获取已满 10 分钟会重新拉取，也可手动刷新。获取失败时仍可阅读已有记录。搜索在本机完成，请求不包含 Codex 账号或会话数据。
 
 ## Codex 用量与账号区分
 
@@ -452,7 +460,7 @@ Windows 使用 PyInstaller `--onedir` 生成应用目录，再用 Inno Setup 生
 ./build_macos.sh
 ```
 
-macOS 按当前 Python 架构生成 Intel 或 Apple Silicon 更新包，使用 ad-hoc 签名。面向陌生用户免提示分发仍需要 Apple Developer ID 签名和公证。
+macOS 正式版仅发布 Apple Silicon 更新包，请使用 arm64 Python 构建。安装包使用 ad-hoc 签名。面向陌生用户免提示分发仍需要 Apple Developer ID 签名和公证。
 
 ## 隐私与日志
 
