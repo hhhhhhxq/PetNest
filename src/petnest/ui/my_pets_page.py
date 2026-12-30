@@ -17,11 +17,14 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from petnest.core.cat_appearance import switch_appearance
+from petnest.core.cat_gait import box
+from petnest.core.cat_shifts import SHIFT_SECONDS, Roster, ShiftPlayback
 from petnest.core.keyboard_cat import (
     CAT_RENDERER,
     COATS,
@@ -29,6 +32,8 @@ from petnest.core.keyboard_cat import (
     CatState,
     cat_preferences,
 )
+from petnest.ui.cat_shift_controls import ShiftPanel, option_group
+from petnest.ui.cat_shift_scene import render_shift
 from petnest.ui.exchange_page import ExchangePage
 from petnest.ui.keyboard_cat_renderer import render_cat
 from petnest.ui.keyboard_preview_input import preview_key
@@ -67,6 +72,9 @@ class MyPetsPage(ExchangePage):
         self._request_permission = request_permission or (lambda: None)
         self._retry_input = retry_input or (lambda: None)
         self._locate_input_app = locate_input_app or (lambda: None)
+        self.shift_window = None
+        self.change_partner = None
+        self._preview_shift = None
         self._loading = False
         self._needs_helper = False
         self.input_guide = None
@@ -113,6 +121,17 @@ class MyPetsPage(ExchangePage):
         self.preview_hint = self._hint("动动鼠标，摸摸它的头，也可以试着打字")
         self.preview_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         stage.addWidget(self.preview_hint)
+        self.shift_buttons = QWidget(self)
+        shift_row = QHBoxLayout(self.shift_buttons)
+        shift_row.setContentsMargins(0, 0, 0, 0)
+        self.change_button = QPushButton("换个搭档 ▾")
+        self.change_button.setObjectName("inputPermission")
+        self.change_button.clicked.connect(self._pick_partner)
+        self.random_button = QPushButton("随机换一只")
+        self.random_button.clicked.connect(self._random_partner)
+        shift_row.addWidget(self.change_button)
+        shift_row.addWidget(self.random_button)
+        stage.addWidget(self.shift_buttons)
         stage.addStretch()
         scale_row = QHBoxLayout()
         scale_row.addWidget(self._label("桌面大小"))
@@ -125,7 +144,20 @@ class MyPetsPage(ExchangePage):
         scale_row.addWidget(self.scale)
         stage.addLayout(scale_row)
         hero.addWidget(self.preview_card, 4)
-        self.outfit, choices = self._card()
+        self.outfit, outfit_layout = self._card()
+        self.cat_pages = QStackedWidget(self)
+        self.cat_tabs, tabs = option_group(["装扮", "换班"], self.cat_pages.setCurrentIndex)
+        self.cat_tabs.button(0).setChecked(True)
+        outfit_layout.addLayout(tabs)
+        outfit_layout.addWidget(self.cat_pages)
+        wardrobe = QWidget(self)
+        choices = QVBoxLayout(wardrobe)
+        choices.setContentsMargins(0, 0, 0, 0)
+        self.cat_pages.addWidget(wardrobe)
+        self.shifts = ShiftPanel(self)
+        self.cat_pages.addWidget(self.shifts)
+        self.shifts.changed.connect(self._save_shift_plan)
+        self.shifts.chosen.connect(self._choose_partner)
         choices.addWidget(self._label("猫咪花纹"))
         self.coat = AppearanceChoices(COATS, icon_size=QSize(60, 60), columns=3, parent=self)
         choices.addWidget(self.coat)
@@ -295,6 +327,10 @@ class MyPetsPage(ExchangePage):
             else "你的桌面小伙伴"
         )
         self.outfit.setVisible(p.renderer == CAT_RENDERER)
+        self.shift_buttons.setVisible(p.renderer == CAT_RENDERER)
+        self._preview_shift = None
+        if p.renderer == CAT_RENDERER:
+            self.shifts.load(raw)
         self.edit_button.setVisible(p.renderer != CAT_RENDERER)
         for check in (self.look, self.petting):
             check.setVisible(p.renderer == CAT_RENDERER)
@@ -346,8 +382,86 @@ class MyPetsPage(ExchangePage):
         if p.renderer == CAT_RENDERER:
             self._update_thumbnails()
             self._appearance_summary(cat_preferences(value))
+            self.shifts.load(value)
+            self._preview_shift = None
         self._draw_preview()
         self._sync_status()
+
+    def refresh_partner(self, identifier):
+        pet = self.selected_package()
+        if pet is not None and pet.identifier == identifier:
+            self._selected()
+
+    def focus_shift_settings(self, identifier):
+        for row, package in enumerate(self._packages):
+            if package.identifier == identifier and package.renderer == CAT_RENDERER:
+                self.pet_list.setCurrentRow(row)
+                self.cat_tabs.button(1).click()
+                self.detail_scroll.verticalScrollBar().setValue(0)
+                return
+
+    def _save_shift_plan(self, plan):
+        pet = self.selected_package()
+        if pet is None or pet.renderer != CAT_RENDERER:
+            return
+        value = {**self._preferences(pet.identifier), "shift": plan}
+        self._save_preferences(pet.identifier, value)
+        if not plan["animate"]:
+            self._preview_shift = None
+        self.shifts.load(value)
+        self._draw_preview()
+
+    def _desktop(self):
+        pet = self.selected_package()
+        if pet is not None and pet.identifier == self._current_id:
+            return self.shift_window
+        return None
+
+    def _choose_partner(self, name):
+        pet = self.selected_package()
+        if pet is None or pet.renderer != CAT_RENDERER:
+            return
+        if self._desktop() is not None:
+            self.change_partner(name)
+            return
+        roster = Roster(self._preferences(pet.identifier))
+        value = roster.select(name)
+        if value is None:
+            self.shifts.load(roster.raw)
+            return
+        self._save_preferences(pet.identifier, value)
+        self._selected()
+        if roster.plan.animate:
+            self._preview_shift = ShiftPlayback(cat_preferences(roster.raw), monotonic())
+            self._draw_preview()
+
+    def _random_partner(self):
+        self._choose_partner(self.shifts.roster.next_member(once=True))
+
+    def _pick_partner(self):
+        desktop = self._desktop()
+        if desktop is not None and desktop.cat_shift:
+            desktop.skip_cat_shift()
+        elif self._preview_shift:
+            self._preview_shift = None
+        else:
+            self.shifts.popup(anchor=self.change_button)
+        self._draw_preview()
+
+    def _shift_preview(self, raw):
+        desktop = self._desktop()
+        if desktop is not None and desktop.cat_shift:
+            return desktop.current_pixmap, desktop.cat_shift.elapsed(monotonic())
+        if self._preview_shift is not None:
+            elapsed = self._preview_shift.elapsed(monotonic())
+            if elapsed < SHIFT_SECONDS:
+                image = render_shift(
+                    elapsed, self._preview_shift.source, cat_preferences(raw),
+                    greeting=self._preview_shift.greeting,
+                )
+                return QPixmap.fromImage(image), elapsed
+            self._preview_shift = None
+        return None
 
     def _appearance_summary(self, options):
         marks = options["white_markings"]
@@ -486,13 +600,34 @@ class MyPetsPage(ExchangePage):
         if p is None:
             return
         if p.renderer == CAT_RENDERER:
+            raw = self._preferences(p.identifier)
+            shifting = self._shift_preview(raw)
+            busy = shifting is not None
+            self.change_button.setText("跳过动画" if busy else "换个搭档 ▾")
+            self.random_button.setEnabled(not busy)
+            self.shifts.setEnabled(not busy)
+            if busy:
+                self.preview_hint.setText(f"{self.shifts.roster.current or '新搭档'} 正在接班…")
+                frame, elapsed = shifting
+                # The greeting floats above the usual portrait crop until it fades.
+                self.preview.set_frame(frame, cat=True, widen=box(elapsed, 0.65, 1.52, 9.72, SHIFT_SECONDS))
+                return
+            desktop = self._desktop()
+            if desktop is not None and desktop.shift_timer.isActive() and self.shifts.isVisible():
+                seconds = (desktop.shift_timer.remainingTime() + 999) // 1000
+                message = f"距下次自动换班 {seconds // 60} 分 {seconds % 60:02d} 秒"
+                if desktop.shift_timer.interval() == 500:
+                    message = "已到换班时间，等待空闲"
+                self.preview_hint.setText(message)
+            else:
+                self.preview_hint.setText("动动鼠标，摸摸它的头，也可以试着打字")
             cursor = self.preview.logical_cursor()
             if cursor != getattr(self, "_preview_cursor", None):
                 self._preview_state.last_activity = monotonic()
             self._preview_cursor = cursor
             image = render_cat(
                 self._preview_state,
-                self._preferences(p.identifier),
+                raw,
                 cursor=cursor,
                 dt=0.05,
             )
@@ -508,6 +643,12 @@ class MyPetsPage(ExchangePage):
             dialog.state.key_event(key, down)
         p = self.selected_package()
         if self.isVisible() and p is not None and p.renderer == CAT_RENDERER:
+            if down and key not in {"reset", "MouseLeft", "MouseRight"}:
+                self._preview_shift = None
+                desktop = self._desktop()
+                if desktop is not None:
+                    desktop.last_typing = monotonic()
+                    desktop.skip_cat_shift()
             self._preview_state.key_event(key, down)
 
     def eventFilter(self, watched, event):

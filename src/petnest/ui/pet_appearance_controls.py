@@ -178,10 +178,14 @@ class PetPreview(QWidget):
         self._pixmap = QPixmap()
         self._source = QRect()
 
-    def set_frame(self, pixmap, *, cat=False):
+    def set_frame(self, pixmap, *, cat=False, widen=0):
         self._pixmap = pixmap
         # Remove empty canvas padding while retaining the cat and floating keycaps.
         self._source = QRect(38, 50, 270, 250) if cat else pixmap.rect()
+        if cat and widen:
+            # Reveal both cats and their bubbles without a jump in preview scale.
+            self._source.adjust(-round(38 * widen), -round(50 * widen),
+                                round(52 * widen), round(20 * widen))
         self.update()
 
     def target_rect(self):
@@ -216,6 +220,11 @@ class PetPreview(QWidget):
 
 
 LIBRARY_STYLE = """
+QPushButton#shiftOption { background: #f7eee5; color: #745c50; border: 1px solid transparent;
+    font-size: 12px; padding: 4px 3px; border-radius: 8px; }
+QPushButton#shiftOption:checked { background: #fff8ef; color: #ad4d28; border-color: #db9067; font-weight: 600; }
+QPushButton#shiftOption:hover { border-color: #e4b496; }
+QPushButton#shiftOption:disabled { color: #a99588; border-color: transparent; }
 QFrame#petLibraryCard { background: #fffdfa; border: 1px solid #eadfd5; border-radius: 16px; }
 QFrame#petPreviewCard { background: #f7eee5; border: 1px solid #eadfd5; border-radius: 16px; }
 QLabel#petSectionTitle { color: #51463e; font-size: 13px; font-weight: 600; }

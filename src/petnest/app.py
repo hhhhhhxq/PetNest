@@ -119,6 +119,9 @@ from petnest.platforms import (
 from petnest.platforms.cursor import CursorController, create_cursor_controller
 from petnest.platforms.keyboard import KeyboardActivityMonitor, create_keyboard_activity_monitor
 from petnest.ui.pet_window import PetWindow
+from petnest.core.keyboard_cat import CAT_RENDERER
+from petnest.core.cat_shifts import Roster
+from petnest.ui.cat_shift_controls import populate_partners
 from petnest.ui.quick_notebook_reminder import QuickNotebookReminderCard
 from petnest.ui.quick_notebook_window import QuickNotebookWindow
 from petnest.ui.pet_action_exchange_dialog import PetActionExchangeDialog
@@ -570,6 +573,12 @@ class PetNest:
             lambda: self.window.open_interaction_toolbox()
         )
         self.pet_context_menu.addSeparator()
+        self.partner_menu = self.pet_context_menu.addMenu("⇄  换个搭档")
+        self.partner_menu.setObjectName("petContextMenu")
+        self.partner_menu.aboutToShow.connect(self._populate_partners)
+        self.partner_separator = self.pet_context_menu.addSeparator()
+        self.window.shift_timer.timeout.connect(self._automatic_shift)
+        self._sync_partner_visibility()
         self.zoom_out_action = self.pet_context_menu.addAction("－  缩小")
         self.zoom_in_action = self.pet_context_menu.addAction("＋  放大")
         self.reset_scale_action = self.pet_context_menu.addAction("↺  恢复默认大小")
@@ -1108,9 +1117,61 @@ class PetNest:
         self.zoom_out_action.setEnabled(scale > display.min_scale)
         self.reset_scale_action.setEnabled(scale != display.default_scale)
         self.interaction_items_action.setVisible(self.window.interaction_items_available)
+        self._sync_partner_visibility()
         self.pause_context_action.setText("▶  继续动画" if self.window.player.is_paused else "Ⅱ  暂停动画")
         self.always_on_top_context_action.setChecked(self.settings.always_on_top)
         self.mouse_follow_context_action.setChecked(self.settings.mouse_follow_enabled)
+
+    def _sync_partner_visibility(self) -> None:
+        visible = self.package.renderer == CAT_RENDERER
+        self.partner_menu.menuAction().setVisible(visible)
+        self.partner_separator.setVisible(visible)
+
+    def _populate_partners(self) -> None:
+        if self.window.cat_shift:
+            self.partner_menu.clear()
+            self.partner_menu.addAction("跳过动画", self.window.skip_cat_shift)
+            return
+        populate_partners(
+            self.partner_menu,
+            Roster(self._pet_preferences(self.package.identifier)),
+            self._change_partner,
+            self._show_shift_settings,
+        )
+
+    def _show_shift_settings(self) -> None:
+        self.show_pet_action_exchange_dialog()
+        self._pet_action_exchange_dialog.my_pets_page.focus_shift_settings(self.package.identifier)
+
+    def _change_partner(self, name: str) -> None:
+        if self._shutdown or self.package.renderer != CAT_RENDERER or self.window.cat_shift:
+            return
+        identifier = self.package.identifier
+        value = Roster(self._pet_preferences(identifier)).select(name)
+        if value is None:
+            return
+        # This changes only the coat. Do not reconfigure input, networking or window placement.
+        settings = replace(self.settings, pet_preferences={**self.settings.pet_preferences, identifier: value})
+        self.settings_manager.save(settings)
+        self.settings = settings
+        self.window.set_cat_preferences(value, shift=True)
+        if self._pet_action_exchange_dialog is not None:
+            self._pet_action_exchange_dialog.my_pets_page.refresh_partner(identifier)
+
+    def _automatic_shift(self) -> None:
+        if self._shutdown or self.package.renderer != CAT_RENDERER or not self.window.shift_plan.automatic:
+            return
+        if (
+            self.window.player.is_paused
+            or not self.window.isVisible()
+            or QApplication.activePopupWidget()
+            or QApplication.activeModalWidget()
+            or self.window.cat_state.keys
+            or monotonic() - self.window.last_typing < 3
+        ):
+            self.window.shift_timer.start(500)
+            return
+        self._change_partner(Roster(self._pet_preferences(self.package.identifier)).next_member())
 
     def _adjust_context_scale(self, delta: float) -> None:
         display = self.package.display
@@ -1636,7 +1697,17 @@ class PetNest:
             dialog.set_app_update_waiting(self._ready_update[0].version)
         elif self._pending_app_update is not None:
             dialog.set_app_update_available(self._pending_app_update)
-        dialog.accepted.connect(lambda: self.apply_settings(dialog.updated_settings()))
+        # A shift can complete while the settings center is open. The pet
+        # library owns these fields, so keep its latest selection and roster.
+        def accept_settings() -> None:
+            updated = replace(
+                dialog.updated_settings(),
+                current_pet_id=self.settings.current_pet_id,
+                pet_preferences=self.settings.pet_preferences,
+            )
+            self.apply_settings(updated)
+
+        dialog.accepted.connect(accept_settings)
         dialog.finished.connect(lambda _result: self._clear_settings_center(dialog))
         if sys.platform == "darwin":
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -1926,6 +1997,8 @@ class PetNest:
                 parent=dialog_parent,
             )
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dialog.my_pets_page.shift_window = self.window
+            dialog.my_pets_page.change_partner = self._change_partner
             dialog.pet_installed.connect(self._handle_pet_exchange_installed)
             dialog.store_pet_installed.connect(self._handle_store_pet_installed)
             dialog.actions_installed.connect(self._handle_actions_exchange_installed)
@@ -2158,6 +2231,7 @@ class PetNest:
         if self._shutdown:
             return
         self._shutdown = True
+        self.window.shift_timer.stop()
         LOGGER.info("PetNest 开始正常退出：pid=%s", os.getpid())
         # 首先撤掉用户可见的界面。外部服务的停止可能需要等待 socket
         # 超时，不能让“退出”菜单看起来像没有响应。
@@ -2977,7 +3051,6 @@ class PetNest:
             self.settings_manager.save(settings)
 
     def _configure_physical_keys(self) -> None:
-        from petnest.core.keyboard_cat import CAT_RENDERER
         self.window.cat_state.reset()
         if self._pet_action_exchange_dialog is not None:
             self._pet_action_exchange_dialog.my_pets_page._preview_state.reset()
@@ -3097,6 +3170,7 @@ class PetNest:
             or not self._keyboard_monitor_running
         ):
             return
+        self.window.last_typing = monotonic()
         self.work_activity.keyboard_activity_started()
         self.keyboard_activity_timer.start()
 
@@ -3577,6 +3651,12 @@ def _pet_context_menu_stylesheet(palette: QPalette) -> str:
         QMenu#petContextMenu::item:disabled {{
             color: {muted};
             background-color: transparent;
+        }}
+        QMenu#petContextMenu::right-arrow {{
+            width: 8px;
+            height: 12px;
+            subcontrol-position: center right;
+            right: 11px;
         }}
         QMenu#petContextMenu::separator {{
             height: 1px;

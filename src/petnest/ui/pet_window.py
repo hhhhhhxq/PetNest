@@ -35,6 +35,8 @@ from PySide6.QtWidgets import QLabel, QWidget
 
 from petnest.core.keyboard_cat import CAT_RENDERER, CatState, cat_preferences
 from petnest.ui.keyboard_cat_renderer import render_cat
+from petnest.core.cat_shifts import Roster, ShiftPlan, ShiftPlayback, SHIFT_SECONDS
+from petnest.ui.cat_shift_scene import render_shift
 from petnest.core.animation_player import AnimationPlayer
 from petnest.core.codex_link import CodexLinkSnapshot
 from petnest.core.interaction_items import InteractionItemResolver, ResolvedInteractionItem
@@ -149,9 +151,16 @@ class PetWindow(QWidget):
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
 
+        self.shift_timer = QTimer(self)
+        self.shift_timer.setSingleShot(True)
+        self.shift_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.cat_shift: ShiftPlayback | None = None
+        self.shift_plan = ShiftPlan()
+        self.last_typing = -float("inf")
         self.cat_state = CatState()
         self.cat_preferences = cat_preferences({})
         self._cat_image = None
+        self._cat_surface = None
         self._cat_previous_cursor = None
         self.package = package
         self._scale = package.display.default_scale
@@ -365,6 +374,8 @@ class PetWindow(QWidget):
 
     def set_paused(self, paused: bool) -> None:
         """暂停或继续动画计时器，保留当前已预加载帧。"""
+        if self.cat_shift is not None:
+            self.cat_shift.set_paused(paused, monotonic())
         if paused:
             self.player.pause()
             self.animation_timer.stop()
@@ -433,7 +444,7 @@ class PetWindow(QWidget):
         if action != self._playing_action:
             self._play_action(action)
         else:
-            self.update()
+            self._update_surface()
 
     def _follow_scale(self, normal_scale: float) -> float:
         display = self.package.display
@@ -578,7 +589,7 @@ class PetWindow(QWidget):
         if self.size() != target_size:
             self.setFixedSize(target_size)
             self.move(self.clamp_position(self.pos()))
-        self.update()
+        self._update_surface()
 
     def set_countdown_appearance(self, *, gap: int, width: int, height: int, theme: str = "cream") -> None:
         """更新倒计时卡片尺寸及它与宠物之间的垂直间距。"""
@@ -589,7 +600,7 @@ class PetWindow(QWidget):
         if self.countdown_is_visible:
             self.setFixedSize(self._scaled_canvas_size())
             self.move(self.clamp_position(self.pos()))
-        self.update()
+        self._update_surface()
 
     def reload_countdown_skins(self, directory: Path | None = None) -> None:
         """加载新皮肤；当前倒计时显示期间延迟到下一次显示再切换。"""
@@ -599,7 +610,7 @@ class PetWindow(QWidget):
         else:
             self._countdown_skins = skins
             self._pending_countdown_skins = None
-        self.update()
+        self._update_surface()
 
     def show_interaction_bubble(self, text: str, *, duration_ms: int = 3_200) -> None:
         """在宠物旁边显示一条短暂的远程互动提示。"""
@@ -698,7 +709,7 @@ class PetWindow(QWidget):
         duration_ms = max(1, int(getattr(effect, "duration_ms", 1_000)))
         interval = max(1, round(duration_ms / len(pixmaps)))
         self._effect_timer.start(interval)
-        self.update()
+        self._update_surface()
         return True
 
     def clear_effect(self) -> None:
@@ -707,7 +718,7 @@ class PetWindow(QWidget):
         self._active_effect_layer = "over"
         self._effect_pixmaps = ()
         self._effect_frame_index = 0
-        self.update()
+        self._update_surface()
 
     def _on_effect_tick(self) -> None:
         if not self._effect_pixmaps:
@@ -720,7 +731,7 @@ class PetWindow(QWidget):
                 return
             next_index = 0
         self._effect_frame_index = next_index
-        self.update()
+        self._update_surface()
 
     def handle_pet_event(self, event: PetEvent) -> None:
         """供应用事件总线传入统一事件，不暴露内部播放细节。"""
@@ -742,9 +753,14 @@ class PetWindow(QWidget):
         self._countdown_bottom_cache.clear()
         self._hover_action_bounds_cache.clear()
         self._alpha_cache.clear()
+        self.shift_timer.stop()
+        self.cat_shift = None
+        self.shift_plan = ShiftPlan()
+        self.last_typing = -float("inf")
         self.cat_state = CatState()
         self.cat_preferences = cat_preferences({})
         self._cat_image = None
+        self._cat_surface = None
         self._cat_previous_cursor = None
         self.package = package
         self._scale = package.display.default_scale
@@ -998,12 +1014,11 @@ class PetWindow(QWidget):
     def _global_window_rect(self) -> QRect:
         return QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
 
-    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        if self._current_pixmap.isNull():
-            return
-        if self.package.renderer == CAT_RENDERER:
-            # Use the complete painted frame (including countdown and effects)
-            # as the native window shape, not merely an in-app mouse hit test.
+    def _update_surface(self) -> None:
+        # Qt clips paintEvent to the window mask already in effect. Prepare
+        # the mask and pixels together before scheduling the paint, otherwise
+        # moving paws and tails get clipped to the previous silhouette.
+        if self.package.renderer == CAT_RENDERER and not self._current_pixmap.isNull():
             ratio = self.devicePixelRatioF()
             image = QImage(
                 round(self.width() * ratio), round(self.height() * ratio),
@@ -1021,13 +1036,20 @@ class PetWindow(QWidget):
             region = QRegion(QBitmap.fromImage(logical.createMaskFromColor(
                 0, Qt.MaskMode.MaskInColor
             )))
+            self._cat_surface = image
             if region != self.mask():
                 self.setMask(region)
-            with QPainter(self) as painter:
-                painter.drawImage(QPoint(0, 0), image)
+        self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        if self._current_pixmap.isNull():
             return
-        painter = QPainter(self)
-        self._paint_contents(painter)
+        with QPainter(self) as painter:
+            if self._cat_surface is None:
+                self._paint_contents(painter)
+            else:
+                painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                painter.drawImage(QPoint(0, 0), self._cat_surface)
 
     def _paint_contents(self, painter: QPainter) -> None:
         painter.setRenderHints(
@@ -1057,7 +1079,7 @@ class PetWindow(QWidget):
             )
         if self._active_effect_layer == "under":
             self._draw_active_effect(painter, pet_rect)
-        if self._follow_motion and self._follow_facing_left and self._playing_action in {"walk", "drag"}:
+        if self.cat_shift is None and self._follow_motion and self._follow_facing_left and self._playing_action in {"walk", "drag"}:
             painter.save()
             painter.translate(pet_rect.left() + pet_rect.width(), 0)
             painter.scale(-1, 1)
@@ -1179,7 +1201,7 @@ class PetWindow(QWidget):
         if self._drop_highlight == highlighted:
             return
         self._drop_highlight = highlighted
-        self.update()
+        self._update_surface()
 
     def _interaction_item_id(self, mime_data: QMimeData) -> str | None:
         if not mime_data.hasFormat(INTERACTION_ITEM_MIME):
@@ -1345,14 +1367,41 @@ class PetWindow(QWidget):
         self._set_current_frame()
         self._start_animation_timer()
 
-    def set_cat_preferences(self, preferences: object) -> None:
+    def set_cat_preferences(self, preferences: object, *, shift=False) -> None:
+        previous = self.cat_preferences
         self.cat_preferences = cat_preferences(preferences)
-        if self.package.renderer == CAT_RENDERER:
+        if self.package.renderer != CAT_RENDERER:
+            return
+        plan = Roster(preferences if isinstance(preferences, dict) else {}).plan
+        changed = any(previous[k] != self.cat_preferences[k]
+                      for k in ("coat", "colors", "white_markings", "keyboard"))
+        if changed or not plan.animate:
+            self.cat_shift = None
+        if shift and plan.animate and not self.player.is_paused:
+            self.cat_shift = ShiftPlayback(previous, monotonic())
+        if shift or changed or plan != self.shift_plan:
+            self.shift_plan = plan
+            self._schedule_shift()
+        self._set_current_frame()
+
+    def _schedule_shift(self) -> None:
+        self.shift_timer.stop()
+        if self.shift_plan.automatic and self.cat_shift is None:
+            self.shift_timer.start(self.shift_plan.minutes * 60_000)
+
+    def skip_cat_shift(self) -> None:
+        if self.cat_shift is not None:
+            self.cat_shift = None
+            self._schedule_shift()
             self._set_current_frame()
 
     def cat_key_event(self, key: str, down: bool) -> None:
         if self.package.renderer == CAT_RENDERER:
             self.cat_state.key_event(key, down)
+            if key not in {"reset", "MouseLeft", "MouseRight"}:
+                self.last_typing = monotonic()
+                if down:
+                    self.skip_cat_shift()
 
     def _set_current_frame(self) -> None:
         if self.package.renderer == CAT_RENDERER:
@@ -1367,14 +1416,24 @@ class PetWindow(QWidget):
             preferences = dict(self.cat_preferences)
             preferences["petting"] = (preferences["petting"] and self._mouse_interaction_enabled
                                       and not self._input_is_transparent)
-            self._cat_image = render_cat(self.cat_state, preferences, cursor=logical,
-                                         action=self.current_action, dt=now - self.cat_state.last_tick)
+            if self.cat_shift is not None and self.cat_shift.elapsed(now) >= SHIFT_SECONDS:
+                self.cat_shift = None
+                self._schedule_shift()
+            if self.cat_shift is not None:
+                self._cat_image = render_shift(
+                    self.cat_shift.elapsed(now), self.cat_shift.source, preferences,
+                    greeting=self.cat_shift.greeting,
+                )
+                self.cat_state.last_activity = now
+            else:
+                self._cat_image = render_cat(self.cat_state, preferences, cursor=logical,
+                                             action=self.current_action, dt=now - self.cat_state.last_tick)
             self.cat_state.last_tick = now
             self._current_pixmap = QPixmap.fromImage(self._cat_image)
             size = self._scaled_canvas_size()
             if self.size() != size:
                 self.setFixedSize(size)
-            self.update()
+            self._update_surface()
             return
         frame = self.player.current_frame
         if frame is None:

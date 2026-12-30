@@ -11,10 +11,14 @@ from pathlib import Path
 
 def render(output):
     from PySide6.QtWidgets import QApplication
+
     from petnest.core.cat_appearance import COATS, KEYBOARDS, PRESETS, apply_preset
+    from petnest.core.cat_gait import motion as shift_pose
     from petnest.core.cat_motion import CatMotion, Point, Spring, SpringPoint
+    from petnest.core.cat_shifts import BUILT_INS, SHIFT_GREETINGS
     from petnest.core.keyboard_cat import cat_preferences
     from petnest.ui.cat_scene import CatScene
+    from petnest.ui.cat_shift_scene import render_shift
 
     app = QApplication.instance() or QApplication([])
     output.mkdir(parents=True, exist_ok=True)
@@ -80,10 +84,25 @@ def render(output):
                 (b.label, round(b.age, 8)) for b in motion.floatingKeycaps
             ]
             manifest[filename] = snapshot
+    # Each coat appears on both sides. Sample turns, paws, independent calls
+    # and the return to the standard renderer, including all keyboard themes.
+    looks = list(BUILT_INS.values())
+    times = (0, 1.58, 1.86, 2.47, 3.21, 3.85, 4.55, 5.52, 6.26, 7.35, 8.27, 8.53, 8.79, 8.86, 9.05, 9.5, 10)
+    for i, look in enumerate(looks):
+        keyboard = tuple(KEYBOARDS)[i % len(KEYBOARDS)]
+        old = cat_preferences({**look, "keyboard": keyboard})
+        new = cat_preferences({**looks[(i + 1) % len(looks)], "keyboard": keyboard})
+        for index, t in enumerate(times):
+            filename = f"shift-{i}-{index:02}.png"
+            greeting = SHIFT_GREETINGS[i % len(SHIFT_GREETINGS)]
+            assert render_shift(t, old, new, greeting=greeting).save(str(output / filename))
+            manifest[filename] = [
+                [round(v, 8) for v in shift_pose(t, leaving)] for leaving in (True, False)
+            ]
     (output / "motion.json").write_text(
         json.dumps(manifest, sort_keys=True, indent=2), encoding="utf-8"
     )
-    print(f"Rendered {len(manifest)} frames from {len(scenarios)} scenarios")
+    print(f"Rendered {len(manifest)} frames from {len(scenarios)+len(looks)} scenarios")
     app.quit()
 
 

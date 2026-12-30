@@ -33,6 +33,7 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: >-
           .\.venv\Scripts\python.exe -m pytest -q
+          tests/test_cat_shift_scene.py tests/test_cat_shifts.py
           tests/test_cat_shared_renderer.py tests/test_cat_appearance.py
           tests/test_cat_animation.py tests/test_keyboard_cat.py
           tests/test_keyboard_activity.py tests/test_pet_library_layout.py
