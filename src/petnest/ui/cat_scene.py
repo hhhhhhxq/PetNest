@@ -4,7 +4,7 @@ This is the single production scene for macOS and Windows. The MIT Swift source
 in native/kurocat is retained as a reference, not as a platform-specific backend.
 """
 
-from math import atan2, cos, sin, hypot, pi, acos, tan
+from math import acos, atan2, cos, hypot, pi, sin, tan
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
@@ -16,10 +16,16 @@ from PySide6.QtGui import (
     QPainterPathStroker,
     QPen,
     QRadialGradient,
+    qGray,
 )
 
-from petnest.core.cat_appearance import custom_coat, resolved_colors
-from petnest.core.cat_motion import KEYCAPS, Point as P, clamp, key_point, quad_point
+from petnest.core.cat_appearance import (
+    KEYBOARD_COLOR_KEYS,
+    custom_coat,
+    resolved_colors,
+)
+from petnest.core.cat_motion import KEYCAPS, clamp, key_point, quad_point
+from petnest.core.cat_motion import Point as P
 from petnest.ui.cat_coat_painter import tabby_texture
 
 
@@ -40,6 +46,22 @@ def blend(a, b, fraction):
             for x, y in zip(a.getRgbF(), b.getRgbF(), strict=True)
         )
     )
+
+
+def _detail_edge(surface, detail):
+    """Add a subtle tint only when all three color channels are close."""
+    difference = max(
+        abs(a - b)
+        for a, b in zip(surface.getRgb()[:3], detail.getRgb()[:3], strict=True)
+    )
+    limit = 10
+    if difference > limit:
+        return None
+    # Gray level chooses the direction only. Pink and blue can be equally bright.
+    ink = color("#000000") if qGray(surface.rgb()) >= 128 else color("#ffffff")
+    # Keep nearly identical keys legible and taper to zero at the first excluded value.
+    strength = 1 - (difference / (limit + 1)) ** 2
+    return blend(surface, ink, 0.24 * strength)
 
 
 # Original calibrated Mac palette converted once to fixed sRGB for both systems.
@@ -148,6 +170,7 @@ class CatScene:
         self.siamese = options["coat"] == "siamese"
         self.pattern = options["coat"]
         self.colors = {k: color(v) for k, v in resolved_colors(options).items()}
+        self.custom_keyboard = any(k in options["colors"] for k in KEYBOARD_COLOR_KEYS)
         self.fur, self.point, self.other = (
             self.colors[k] for k in ("fur", "point", "secondary")
         )
@@ -291,8 +314,11 @@ class CatScene:
             ),
         }
         body, border, wheel = palettes[self.options["keyboard"]]
-        if any(k in self.options["colors"] for k in ("case", "keys", "accent")):
+        wheel_edge = None
+        if self.custom_keyboard:
             body, border, wheel = (self.colors[k] for k in ("keys", "case", "accent"))
+            border = _detail_edge(border, body) or border
+            wheel_edge = _detail_edge(body, wheel)
         shape = ellipse(QRectF(-13.5, -16.5, 27, 33))
         self.fill(shape, body)
         for x, spring in ((0, m.mousePressLeft), (-14, m.mousePressRight)):
@@ -305,7 +331,10 @@ class CatScene:
                 )
                 p.restore()
         self.stroke(Path(P(0, 16)).line(P(0, 1.5)), alpha(border, 0.32), 1.05)
-        self.fill(rounded(QRectF(-1.9, 2.5, 3.8, 8.5), 1.9), wheel)
+        roller = rounded(QRectF(-1.9, 2.5, 3.8, 8.5), 1.9)
+        self.fill(roller, wheel)
+        if wheel_edge is not None:
+            self.stroke(roller, wheel_edge, 0.9)
         self.stroke(shape, border, 1.7)
         p.restore()
 
@@ -352,15 +381,21 @@ class CatScene:
             ),
         }
         base, deck, keycolor, border, accent = palettes[self.options["keyboard"]]
-        if any(k in self.options["colors"] for k in ("case", "keys", "accent")):
+        key_edge = accent_edge = None
+        if self.custom_keyboard:
             deck, keycolor, accent = (
                 self.colors[k] for k in ("case", "keys", "accent")
             )
             base, border = blend(deck, color("#000000"), 0.25), alpha(deck, 0.65)
+            key_edge = _detail_edge(deck, keycolor)
+            accent_edge = _detail_edge(deck, accent)
         self.fill(
             rounded_quad([P(v.x, v.y + 6.5) for v in (tl, tr, br, bl)], 5.5), base
         )
-        self.fill(rounded_quad([tl, tr, br, bl], 5), deck)
+        frame = rounded_quad([tl, tr, br, bl], 5)
+        self.fill(frame, deck)
+        if key_edge is not None:
+            self.stroke(frame, key_edge, 0.75)
         for key, row, x, width in KEYCAPS:
             glow = self.m.keyGlow.get(key, 0)
             u0, u1 = 1 - x - width + 0.0028, 1 - x - 0.0028
@@ -369,11 +404,13 @@ class CatScene:
                 quad_point(u, v) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
             ]
             shape = rounded_quad([P(v.x, v.y + glow * 1.9) for v in vertices], 1.6)
-            fill = accent if key in ("Esc", "Enter") else keycolor
+            is_accent = key in ("Esc", "Enter")
+            fill = accent if is_accent else keycolor
+            edge = accent_edge if is_accent else key_edge
             if glow > 0.02:
                 fill = blend(fill, self.glow, glow * 0.55)
             self.fill(shape, fill)
-            self.stroke(shape, border, 0.65)
+            self.stroke(shape, edge or border, 0.78 if edge is not None else 0.65)
         for key, glow in self.m.keyGlow.items():
             if glow > 0.05:
                 center, radius = key_point(key), 17 + glow * 6

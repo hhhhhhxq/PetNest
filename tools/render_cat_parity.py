@@ -38,6 +38,17 @@ def render(output):
             scenarios.append(
                 (f"{coat}-{action}", cat_preferences({"coat": coat}), action)
             )
+    # The built-in themes bypass custom key, wheel and mouse outlines.
+    for name, deck, keys, accent, action in (
+        ("white", "#FFFFFF", "#FFFFFF", "#FFFFFF", "typing"),
+        ("black", "#000000", "#000000", "#000000", "mouse"),
+        ("delta-10", "#EDBDC8", "#F7C7D2", "#B35444", "typing"),
+        ("delta-11", "#EDBDC8", "#F8C8D3", "#B35444", "typing"),
+        ("equal-gray", "#FFB0BF", "#B1D6EF", "#B35444", "mouse"),
+        ("accent-only", "#FFFFFF", "#444444", "#FFFFFF", "multi"),
+    ):
+        colors = {"case": deck, "keys": keys, "accent": accent}
+        scenarios.append((f"keyboard-{name}", cat_preferences({"colors": colors}), action))
     for name, options, action in scenarios:
         motion, scene = CatMotion(), CatScene(options)
         for frame in range(1, 97):

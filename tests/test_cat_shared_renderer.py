@@ -6,12 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, qGray
 
 from petnest.core.cat_appearance import COATS
 from petnest.core.cat_motion import CatMotion, Point, Spring, key_point
 from petnest.core.keyboard_cat import CatState, cat_preferences
-from petnest.ui.cat_scene import CatScene, Path as ScenePath
+from petnest.ui.cat_scene import CatScene, _detail_edge
+from petnest.ui.cat_scene import Path as ScenePath
 from petnest.ui.keyboard_cat_renderer import render_cat
 
 FIXTURES = Path(__file__).parent / "fixtures/keyboard_cat"
@@ -37,6 +38,69 @@ def test_matches_approved_mac_artwork(qapp, filename):
     assert intersection / union > 0.997
     # Small CoreGraphics vs Qt edge/gradient rasterization differences are expected.
     assert error / union < 1.8
+
+
+@pytest.mark.parametrize(
+    "deck,keys,accent",
+    [
+        ("#ffffff", "#ffffff", "#ffffff"),
+        ("#000000", "#000000", "#000000"),
+        ("#ffffff", "#fafafa", "#ffc440"),
+        ("#ffffff", "#444444", "#ffffff"),
+    ],
+)
+def test_custom_keyboard_keeps_fill_and_visible_edges(qapp, deck, keys, accent):
+    colors = {"case": deck, "keys": keys, "accent": accent}
+    image = render_cat(CatState(), {"colors": colors}, dt=0)
+    assert image.pixelColor(102, 258).name() == deck
+    for key, expected in (("A", keys), ("Esc", accent), ("Enter", accent)):
+        center = key_point(key)
+        x, y = round(center.x), round(center.y)
+        fill = image.pixelColor(x, y)
+        assert fill.name() == expected
+        # At native size each cap is about eight pixels tall.
+        assert (
+            max(
+                abs(image.pixelColor(x, y - dy).lightness() - fill.lightness())
+                for dy in (3, 4, 5)
+            )
+            >= 20
+        )
+    if deck == keys == accent:
+        # The matching mouse's wheel must not disappear into its body either.
+        assert image.pixelColor(76, 265).name() == accent
+        assert (
+            abs(image.pixelColor(76, 260).lightness() - QColor(accent).lightness())
+            >= 20
+        )
+
+
+@pytest.mark.parametrize("keys", ["#b1d6ef", "#a5e8d2"])
+def test_equal_gray_different_hues_keep_original_borders(keys):
+    pink, other = QColor("#ffb0bf"), QColor(keys)
+    assert qGray(pink.rgb()) == qGray(other.rgb())
+    assert _detail_edge(pink, other) is None
+    assert _detail_edge(other, pink) is None
+
+
+@pytest.mark.parametrize("channel", [0, 1, 2])
+def test_detail_edge_includes_ten_but_stops_at_eleven(channel):
+    deck = QColor("#d0d0d0")
+    rgb = list(deck.getRgb()[:3])
+    rgb[channel] += 10
+    edge = _detail_edge(deck, QColor(*rgb))
+    assert edge is not None and edge != deck
+    rgb[channel] += 1
+    assert _detail_edge(deck, QColor(*rgb)) is None
+    assert _detail_edge(QColor(*rgb), deck) is None
+
+
+def test_similar_pinks_get_a_subtle_tinted_seam():
+    pink = QColor("#f2c1cc")
+    same = _detail_edge(pink, pink)
+    near = _detail_edge(pink, QColor("#fac9d4"))
+    assert same.red() > same.blue() > same.green()
+    assert 0 < pink.red() - near.red() < pink.red() - same.red() <= 65
 
 
 @pytest.mark.parametrize("coat", COATS)
@@ -128,9 +192,15 @@ def test_local_input_uses_same_names_as_global_input(
     assert local.preview_key(event) == expected
 
 
-def test_windows_and_mac_physical_codes_produce_identical_animation(qapp):
+@pytest.mark.parametrize(
+    "colors",
+    [{}, {"case": "#ffffff", "keys": "#ffffff", "accent": "#ffffff"}],
+    ids=["default", "all-white"],
+)
+def test_windows_and_mac_physical_codes_produce_identical_animation(qapp, colors):
     from petnest.platforms.physical_keys import MAC_KEYS, WINDOWS_KEYS
 
+    options = {"sleep_enabled": False, "colors": colors}
     a, b = CatState(), CatState()
     mac_codes, win_codes = [0, 1, 56], [65, 83, 160]
     for down in (True, False):
@@ -139,8 +209,8 @@ def test_windows_and_mac_physical_codes_produce_identical_animation(qapp):
             b.key_event(WINDOWS_KEYS[bc], down)
         for i in range(30):
             cursor = QPointF(400 - i * 3, 100)
-            assert render_cat(a, {"sleep_enabled": False}, cursor=cursor) == render_cat(
-                b, {"sleep_enabled": False}, cursor=cursor
+            assert render_cat(a, options, cursor=cursor) == render_cat(
+                b, options, cursor=cursor
             )
 
 
