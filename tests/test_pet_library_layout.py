@@ -207,7 +207,7 @@ def test_input_drag_offers_only_installed_app(permission_page, qtbot, monkeypatc
 
     class TestDrag(input_permission_guide.QDrag):
         def exec(self, action):
-            drags.append((action, [u.toLocalFile() for u in self.mimeData().urls()]))
+            drags.append((action, [Path(u.toLocalFile()) for u in self.mimeData().urls()]))
 
     monkeypatch.setattr(input_permission_guide, "QDrag", TestDrag)
     qtbot.mousePress(tile, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
@@ -215,7 +215,7 @@ def test_input_drag_offers_only_installed_app(permission_page, qtbot, monkeypatc
     assert not drags
     qtbot.mouseMove(tile, QPoint(60, 10))
     qtbot.mouseRelease(tile, Qt.MouseButton.LeftButton)
-    assert drags == [(Qt.DropAction.CopyAction, [str(target)])]
+    assert drags == [(Qt.DropAction.CopyAction, [target])]
 
 
 def test_missing_helper_never_opens_an_empty_authorization_flow(permission_page):
