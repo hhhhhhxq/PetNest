@@ -28,10 +28,7 @@ PETNEST_VERSION=$(PYTHONPATH=src "$PETNEST_ROOT/.venv/bin/python" -c 'from petne
 if ! /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PETNEST_VERSION" dist/local-macos/PetNest.app/Contents/Info.plist 2>/dev/null; then
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $PETNEST_VERSION" dist/local-macos/PetNest.app/Contents/Info.plist
 fi
+sh tools/build_macos_input.sh dist/local-macos/PetNest.app "$PETNEST_SIGN_IDENTITY"
 codesign --force --deep --sign "$PETNEST_SIGN_IDENTITY" dist/local-macos/PetNest.app
 codesign --verify --deep --strict dist/local-macos/PetNest.app
-if [ "$PETNEST_SIGN_IDENTITY" = "-" ]; then
-  echo "注意：本次使用临时签名。替换旧应用后，系统可能仍显示输入监控已开启，但旧授权不匹配新版。"
-  echo "此时需在输入监控列表移除旧 PetNest，重新添加 /Applications/PetNest.app 并开启，再重新启动。"
-  echo "持续开发请通过 PETNEST_CODESIGN_IDENTITY 指定同一有效签名证书，以保持应用身份。"
-fi
+echo "首次开启键盘互动时，请在系统设置的输入监控中允许 PetNest Input。"

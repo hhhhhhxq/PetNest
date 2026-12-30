@@ -54,6 +54,10 @@ def create_keyboard_activity_monitor(
 
         return WindowsKeyboardActivityMonitor()
     if name == "darwin":
+        if getattr(sys, "frozen", False):
+            from petnest.platforms.macos_input import InstalledInputMonitor
+
+            return InstalledInputMonitor()
         from petnest.platforms.macos_keyboard import MacOSKeyboardActivityMonitor
 
         return MacOSKeyboardActivityMonitor()

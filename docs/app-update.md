@@ -66,4 +66,8 @@ python tools/create_app_update_manifest.py `
 
 ## macOS 构建
 
+构建机需要安装 Xcode 命令行工具。发布脚本和本地构建脚本都会先编译并签名 `Contents/Helpers/PetNest Input.app`，再签名整个主应用。发布时仍只提供一个 ZIP。
+
+用户在安装版中首次启用键盘互动时，PetNest 将组件安装到当前用户的 `~/Library/Application Support/PetNest/Input/v1/`。升级主程序时，同版本组件通过校验后继续使用。不要在主程序更新时清理这个目录。若需要改变监听组件或通信协议，应单独安排组件版本迁移并验证重新授权流程。只更新内置副本不会替换已有用户的组件。
+
 正式版仅面向 Apple 芯片 Mac。使用 arm64 Python 运行 `./build_macos.sh` 会生成 ad-hoc 签名的 `dist/PetNest.app` 和可上传 Release 的 `dist/release/PetNest-macOS-arm64-<version>.zip`。当前构建机没有 Apple Developer 证书，因此该产物未公证；第一次安装仍可能需要在系统“隐私与安全性”中确认打开。应用内更新会校验 Release 摘要以及 ZIP 内 `.app` 的代码签名后再替换。

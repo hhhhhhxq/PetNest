@@ -31,7 +31,9 @@ chmod +x dist/PetNest.app/Contents/MacOS/PetNestUpdater
 if ! /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" dist/PetNest.app/Contents/Info.plist 2>/dev/null; then
   /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" dist/PetNest.app/Contents/Info.plist
 fi
+sh tools/build_macos_input.sh dist/PetNest.app
 codesign --force --deep --sign - dist/PetNest.app
+codesign --verify --deep --strict dist/PetNest.app
 mkdir -p dist/release
 ARCHIVE="PetNest-macOS-$ARCH-$VERSION.zip"
 ditto -c -k --keepParent --norsrc dist/PetNest.app "dist/release/$ARCHIVE"
