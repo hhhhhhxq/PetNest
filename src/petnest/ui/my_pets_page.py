@@ -14,12 +14,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
     QWidget,
 )
 
+from petnest.core.cat_appearance import switch_appearance
 from petnest.core.keyboard_cat import (
     CAT_RENDERER,
     COATS,
@@ -27,14 +29,15 @@ from petnest.core.keyboard_cat import (
     CatState,
     cat_preferences,
 )
-from petnest.ui.keyboard_preview_input import preview_key
-from petnest.core.cat_appearance import switch_appearance
 from petnest.ui.exchange_page import ExchangePage
 from petnest.ui.keyboard_cat_renderer import render_cat
+from petnest.ui.keyboard_preview_input import preview_key
 from petnest.ui.pet_appearance_controls import (
     LIBRARY_STYLE,
     AppearanceChoices,
+    PetListDelegate,
     PetPreview,
+    PetTitle,
     PetToggle,
 )
 
@@ -76,6 +79,9 @@ class MyPetsPage(ExchangePage):
         self.pet_list.setFixedWidth(180)
         root.addWidget(self.pet_list)
         self.detail_scroll = QScrollArea(self)
+        self.pet_list.setItemDelegate(PetListDelegate(self.pet_list))
+        self.pet_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.pet_list.setMouseTracking(True)
         self.detail_scroll.setObjectName("petDetailScroll")
         self.detail_scroll.setWidgetResizable(True)
         self.detail_scroll.setHorizontalScrollBarPolicy(
@@ -89,10 +95,8 @@ class MyPetsPage(ExchangePage):
         layout.setSpacing(12)
         self.detail_scroll.setWidget(self.detail)
         heading = QHBoxLayout()
-        self.title = QLabel(self)
-        self.title.setObjectName("petDetailTitle")
-        heading.addWidget(self.title)
-        heading.addStretch()
+        self.title = PetTitle(self)
+        heading.addWidget(self.title, 1)
         self.active_badge = QLabel(self)
         self.active_badge.setObjectName("petStatusBadge")
         heading.addWidget(self.active_badge)
@@ -251,12 +255,17 @@ class MyPetsPage(ExchangePage):
         self._current_id = current_id
         self.pet_list.blockSignals(True)
         self.pet_list.clear()
-        for p in packages:
+        for p in self._packages:
+            active = p.identifier == current_id
             badge = "可换装 · 键鼠互动" if p.renderer == CAT_RENDERER else "动作陪伴"
-            self.pet_list.addItem(
-                f"{p.name}{' · 正在陪伴' if p.identifier == current_id else ''}\n{badge}"
-            )
-        index = next((i for i, p in enumerate(packages) if p.identifier == wanted), 0)
+            if active:
+                badge = "正在陪伴 · " + ("键鼠互动" if p.renderer == CAT_RENDERER else badge)
+            name = " ".join(p.name.splitlines())
+            item = QListWidgetItem(f"{name}\n{badge}")
+            item.setData(Qt.ItemDataRole.UserRole, active)
+            item.setToolTip(name)
+            self.pet_list.addItem(item)
+        index = next((i for i, p in enumerate(self._packages) if p.identifier == wanted), 0)
         self.pet_list.setCurrentRow(index)
         self.pet_list.blockSignals(False)
         self._selected()
@@ -271,7 +280,7 @@ class MyPetsPage(ExchangePage):
         self._loading = True
         raw = self._preferences(p.identifier)
         options = cat_preferences(raw)
-        self.title.setText(p.name)
+        self.title.set_name(p.name)
         self.active_badge.setText(
             "正在陪伴" if p.identifier == self._current_id else "预览中"
         )

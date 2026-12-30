@@ -1,16 +1,84 @@
 """Visual choices and an aspect-fit preview for the pet library."""
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QCursor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
-    QHBoxLayout,
     QGridLayout,
+    QHBoxLayout,
+    QLabel,
     QSizePolicy,
+    QStyle,
+    QStyledItemDelegate,
     QToolButton,
     QWidget,
 )
+
+
+class PetTitle(QLabel):
+    """Keep the full name available without widening the scroll area."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("petDetailTitle")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._name = ""
+
+    def set_name(self, name):
+        self._name = " ".join(name.splitlines())
+        self.setToolTip(self._name)
+        self._fit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self):
+        self.setText(self.fontMetrics().elidedText(
+            self._name, Qt.TextElideMode.ElideRight, self.contentsRect().width()
+        ))
+
+
+class PetListDelegate(QStyledItemDelegate):
+    """Use the same font metrics for row layout and painting, even before show."""
+
+    def sizeHint(self, option, index):
+        return QSize(0, max(62, 2 * option.fontMetrics.height() + 30))
+
+    def paint(self, painter, option, index):
+        name, _, subtitle = index.data().partition("\n")
+        active = index.data(Qt.ItemDataRole.UserRole)
+        selected = option.state & QStyle.StateFlag.State_Selected
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        card = option.rect.adjusted(0, 0, 0, -6)
+        if selected or option.state & QStyle.StateFlag.State_MouseOver:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#f9ebe1" if selected else "#f7f0e9"))
+            painter.drawRoundedRect(card, 10, 10)
+        line = option.fontMetrics.height()
+        top = card.top() + (card.height() - 2 * line - 4) // 2
+        title = QRect(card.left() + 12, top, card.width() - 24, line)
+        detail = title.translated(0, line + 4)
+        align = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+        font = QFont(option.font)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("#a95331" if selected else "#51463e"))
+        painter.drawText(title, align, painter.fontMetrics().elidedText(
+            name, Qt.TextElideMode.ElideRight, title.width()
+        ))
+        font.setBold(False)
+        font.setPixelSize(max(10, option.fontMetrics.height() - 4))
+        painter.setFont(font)
+        painter.setPen(QColor("#49785e" if active else "#796b61"))
+        painter.drawText(detail, align, painter.fontMetrics().elidedText(
+            subtitle, Qt.TextElideMode.ElideRight, detail.width()
+        ))
+        painter.restore()
 
 
 class PetToggle(QCheckBox):
@@ -164,6 +232,4 @@ QToolButton#appearanceChoice:checked { background: #fff0e5; border-color: #d68c6
 QToolButton#appearanceChoice:focus { border-color: #a76747; }
 QScrollArea#petDetailScroll, QWidget#petDetailBody { background: transparent; border: none; }
 QListWidget#petLibraryList { border: none; background: transparent; outline: none; }
-QListWidget#petLibraryList::item { padding: 13px 10px; margin-bottom: 6px; border-radius: 10px; }
-QListWidget#petLibraryList::item:selected { background: #f9ebe1; color: #ad6949; }
 """

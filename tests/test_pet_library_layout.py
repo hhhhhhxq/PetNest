@@ -1,5 +1,6 @@
 """User-visible library selection, permission guidance and layout regressions."""
 
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,39 @@ def test_preview_and_controls_never_overlap_in_permission_flow(library, qtbot, s
     assert viewport.rect().contains(
         page.privacy.mapTo(viewport, page.privacy.rect().center())
     )
+
+
+@pytest.mark.parametrize("size", [(1180, 680), (1220, 760)])
+def test_pet_list_rows_fit_long_names_before_show_and_after_refresh(
+    library, qtbot, size
+):
+    from dataclasses import replace
+
+    dialog, _, _ = library
+    page = dialog.my_pets_page
+    cat = page.selected_package()
+    long_name = "奶茶小猫的超长名字" * 20
+    pets = [
+        cat,
+        replace(cat, identifier="second", name="水豚噜噜-表情包版"),
+        replace(cat, identifier="long", name=long_name),
+    ]
+    dialog.hide()
+    dialog.resize(*size)
+    page.refresh_packages(pets, cat.identifier)
+    dialog.show()
+    listing = page.pet_list
+    for row in (0, 2, 1):
+        listing.setCurrentRow(row)
+        qtbot.wait(10)
+        rects = [listing.visualItemRect(listing.item(i)) for i in range(3)]
+        for rect in rects:
+            assert rect.height() >= 2 * listing.fontMetrics().height() + 24
+            assert listing.viewport().rect().contains(rect)
+        assert not any(a.intersects(b) for a, b in pairwise(rects))
+        assert listing.horizontalScrollBar().maximum() == 0
+        assert page.detail_scroll.horizontalScrollBar().maximum() == 0
+        if row == 2:
+            assert listing.item(2).toolTip() == page.title.toolTip() == long_name
+            assert page.title.text().endswith("…")
+        page.refresh_packages(pets, cat.identifier)
