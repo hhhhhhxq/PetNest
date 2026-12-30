@@ -486,6 +486,7 @@ class PetNest:
         self._lan_interaction_dialog: LanInteractionDialog | None = None
         self.lan_firewall_advisor.status_changed.connect(self._handle_lan_firewall_status)
         self.lan_firewall_advisor.repair_finished.connect(self._handle_lan_firewall_repair_finished)
+        self.window.input_guide_activated.connect(self._open_input_guide)
         self.window.lan_firewall_notice_activated.connect(self.show_lan_interaction_dialog)
         self.window.lan_firewall_notice_dismissed.connect(self._dismiss_lan_firewall_notice)
         self.peer_registry = KnownLanPeerRegistry(
@@ -972,6 +973,10 @@ class PetNest:
 
     def apply_settings(self, settings: Settings) -> None:
         """立即应用可安全即时修改的设置，并持久化其非敏感值。"""
+        # A settings window opened while the helper was connecting can hold
+        # an older snapshot. Saving it must not bring back a consumed guide.
+        if settings.macos_input_guide_pending and not self.settings.macos_input_guide_pending:
+            settings = replace(settings, macos_input_guide_pending=False)
         startup_configuration_changed = settings.run_at_startup != self.settings.run_at_startup
         if startup_configuration_changed:
             previous_startup_value = self.settings.run_at_startup
@@ -2164,6 +2169,7 @@ class PetNest:
             self._run_shutdown_step("关闭 Tibo 动态窗口", self._tibo_updates_dialog.close)
         self._run_shutdown_step("清理 Codex 联动状态", self.codex_link.clear)
         self._run_shutdown_step("隐藏 Codex 状态气泡", self.window.clear_codex_status)
+        self._run_shutdown_step("隐藏键盘互动提醒", self.window.clear_input_guide)
         self._run_shutdown_step("隐藏防火墙提醒", self.window.clear_lan_firewall_notice)
         self._run_shutdown_step("隐藏互动提示", self.window.clear_interaction_bubble)
         self._run_shutdown_step("停止互动动效", self.window.clear_effect)
@@ -3005,9 +3011,35 @@ class PetNest:
             except (OSError, RuntimeError):
                 self._handle_physical_key(self._physical_key_generation, "reset", False)
 
+    def _open_input_guide(self) -> None:
+        self.show_pet_action_exchange_dialog("我的宠物")
+        dialog = self._pet_action_exchange_dialog
+        if dialog is not None and dialog.current_page_name() == "我的宠物":
+            dialog.my_pets_page.focus_input_card(self.package.identifier)
+
+    def _sync_input_upgrade_guide(self) -> None:
+        # The installed Mac helper is the only monitor reporting this state.
+        required = getattr(self.keyboard_activity_monitor, "input_permission_required", None)
+        if required is not True:
+            self.window.clear_input_guide()
+        if required is None or not self.settings.macos_input_guide_pending:
+            return
+        if required:
+            if not self.window.isVisible():
+                return
+            self.window.show_input_guide()
+        # A connected user should never get the migration message after
+        # deliberately revoking permission later.
+        self.settings = replace(self.settings, macos_input_guide_pending=False)
+        try:
+            self.settings_manager.save(self.settings)
+        except OSError:
+            LOGGER.warning("键盘互动升级提醒状态保存失败", exc_info=True)
+
     def _poll_keyboard_permission(self) -> None:
         if self._shutdown or not self.settings.keyboard_working_enabled:
             return
+        self._sync_input_upgrade_guide()
         probe = getattr(self.keyboard_activity_monitor, "permission_granted", None)
         if not callable(probe):
             return
@@ -3054,6 +3086,7 @@ class PetNest:
             self.keyboard_activity_monitor.stop()
             self._keyboard_monitor_running = False
         if not should_run:
+            self.window.clear_input_guide()
             self.keyboard_activity_timer.stop()
             self.work_activity.reset_keyboard()
 

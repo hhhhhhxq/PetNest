@@ -232,4 +232,13 @@ QToolButton#appearanceChoice:checked { background: #fff0e5; border-color: #d68c6
 QToolButton#appearanceChoice:focus { border-color: #a76747; }
 QScrollArea#petDetailScroll, QWidget#petDetailBody { background: transparent; border: none; }
 QListWidget#petLibraryList { border: none; background: transparent; outline: none; }
+QFrame#petLibraryCard[needsInput="true"] {
+    background: #fff5eb; border: 2px solid #dc8455;
+}
+QPushButton#inputPermission {
+    color: white; background: #b95831; border: 1px solid #b95831;
+    font-weight: 600; border-radius: 9px; padding: 8px 14px;
+}
+QPushButton#inputPermission:hover { background: #a84a26; }
+QPushButton#inputPermission:focus { border: 2px solid #783419; }
 """

@@ -130,3 +130,134 @@ def test_pet_list_rows_fit_long_names_before_show_and_after_refresh(
             assert listing.item(2).toolTip() == page.title.toolTip() == long_name
             assert page.title.text().endswith("…")
         page.refresh_packages(pets, cat.identifier)
+
+
+@pytest.fixture
+def permission_page(library, monkeypatch, tmp_path):
+    import sys
+
+    from petnest.platforms.macos_input import DENIED, NAME, InstalledInputMonitor
+
+    dialog, _, status = library
+    page = dialog.my_pets_page
+    monkeypatch.setattr(sys, "platform", "darwin")
+    path = tmp_path / "Input" / "v1" / NAME
+    binary = path / "Contents/MacOS/PetNestInput"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    monkeypatch.setattr(
+        InstalledInputMonitor, "authorization_target", staticmethod(lambda: path)
+    )
+    requests = []
+    monkeypatch.setattr(page, "_request_permission", lambda: requests.append("open"))
+    status[0] = DENIED
+    page.focus_input_card(page.selected_package().identifier)
+    return page, status, requests, path
+
+
+def test_input_helper_permission_names_component(permission_page, qtbot):
+    from petnest.platforms.macos_input import FAILED, PENDING, READY
+
+    page, status, requests, _ = permission_page
+    qtbot.wait(20)
+    assert page.input_card.property("needsInput")
+    assert "PetNest Input" in page.permission_status.text()
+    assert "旧版" in page.input_explanation.text()
+    assert "不用点" in page.input_explanation.text()
+    assert page.detail_scroll.horizontalScrollBar().maximum() == 0
+    assert page.permission_button.isVisible()
+    assert page.locate_button.isHidden() and page.retry_button.isHidden()
+    assert page.window().focusWidget() is page.permission_button
+    viewport = page.detail_scroll.viewport()
+    assert viewport.rect().contains(
+        page.permission_button.rect().translated(
+            page.permission_button.mapTo(viewport, QPoint())
+        )
+    )
+    assert not requests and page.input_guide is None
+    page.permission_button.click()
+    guide = page.input_guide
+    assert requests == ["open"]
+    assert guide.isVisible() and guide.tile.isVisible()
+    assert guide.copy_button.isHidden() and "退出并重新打开" in guide.note.text()
+    guide.fallback.click()
+    assert guide.copy_button.isVisible() and "⇧⌘G" in guide.steps.text()
+    guide.close()
+    page.permission_button.click()
+    assert page.input_guide is guide and guide.copy_button.isHidden()
+    status[0] = PENDING
+    page._sync_status()
+    assert guide.isVisible() and page.retry_button.isHidden()
+    for value in (READY, FAILED):
+        status[0] = value
+        page._sync_status()
+        assert guide.isHidden()
+        assert not page.input_card.property("needsInput")
+        assert page.permission_button.isHidden() and page.locate_button.isHidden()
+        assert page.retry_button.isVisible() == (value == FAILED)
+
+
+def test_input_drag_offers_only_installed_app(permission_page, qtbot, monkeypatch):
+    from petnest.ui import input_permission_guide
+
+    page, _, _, target = permission_page
+    page.permission_button.click()
+    tile = page.input_guide.tile
+    drags = []
+
+    class TestDrag(input_permission_guide.QDrag):
+        def exec(self, action):
+            drags.append((action, [u.toLocalFile() for u in self.mimeData().urls()]))
+
+    monkeypatch.setattr(input_permission_guide, "QDrag", TestDrag)
+    qtbot.mousePress(tile, Qt.MouseButton.LeftButton, pos=QPoint(5, 5))
+    qtbot.mouseMove(tile, QPoint(7, 5))
+    assert not drags
+    qtbot.mouseMove(tile, QPoint(60, 10))
+    qtbot.mouseRelease(tile, Qt.MouseButton.LeftButton)
+    assert drags == [(Qt.DropAction.CopyAction, [str(target)])]
+
+
+def test_missing_helper_never_opens_an_empty_authorization_flow(permission_page):
+    page, _, requests, target = permission_page
+    (target / "Contents/MacOS/PetNestInput").unlink()
+    page.permission_button.click()
+    guide = page.input_guide
+    assert guide.missing.isVisible()
+    assert guide.tile.isHidden() and guide.fallback.isHidden()
+    assert not requests
+
+
+def test_windows_never_displays_mac_guide(library, monkeypatch):
+    from types import SimpleNamespace
+
+    from petnest.ui import my_pets_page
+
+    monkeypatch.setattr(my_pets_page, "sys", SimpleNamespace(platform="win32"))
+    dialog, _, status = library
+    page = dialog.my_pets_page
+    status[0] = "无法安装 Windows 键盘监听"
+    page._sync_status()
+    assert page.retry_button.isVisible()
+    assert page.permission_button.isHidden() and page.locate_button.isHidden()
+    assert page.input_guide is None
+
+
+@pytest.mark.parametrize("event", ["disable", "leave", "close", "select"])
+def test_guide_dismisses_when_no_longer_relevant(permission_page, event):
+    from dataclasses import replace
+
+    page, _, _, _ = permission_page
+    cat = page.selected_package()
+    page.refresh_packages([cat, replace(cat, identifier="other")], cat.identifier)
+    page.permission_button.click()
+    assert page.input_guide.isVisible()
+    if event == "disable":
+        page.keys.setChecked(False)
+    elif event == "leave":
+        page.deactivate()
+    elif event == "close":
+        page.window().close()
+    else:
+        page.pet_list.setCurrentRow(1)
+    assert page.input_guide.isHidden()

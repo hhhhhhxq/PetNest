@@ -29,7 +29,7 @@ jobs:
         run: |
           .venv/bin/python -m pytest -q tests/test_credit_tracking.py tests/test_codex_usage*.py tests/test_tibo_updates*.py \
             tests/test_macos_updater.py tests/test_macos_build_script.py tests/test_hot_updates.py \
-            tests/test_macos_input.py tests/test_keyboard_activity.py
+            tests/test_macos_input.py tests/test_input_upgrade_guide.py tests/test_keyboard_activity.py tests/test_pet_library_layout.py
       - name: Build and verify application archive
         run: |
           sh build_macos.sh

@@ -46,6 +46,7 @@ from petnest.ui.codex_status_bubble import CodexStatusBubble
 from petnest.ui.drag_cursor_overlay import DragCursorOverlay
 from petnest.ui.interaction_item_toolbox import INTERACTION_ITEM_MIME, InteractionItemToolbox
 from petnest.ui.lan_firewall_notice import LanFirewallNoticeBubble
+from petnest.ui.pet_notice import PetNoticeBubble
 
 PositionSaved = Callable[[QPoint], object]
 
@@ -114,6 +115,7 @@ class PetWindow(QWidget):
     context_menu_requested = Signal(QPoint)
     countdown_clicked = Signal()
     codex_status_activated = Signal()
+    input_guide_activated = Signal()
     lan_firewall_notice_activated = Signal()
     lan_firewall_notice_dismissed = Signal()
     position_changed = Signal()
@@ -235,6 +237,7 @@ class PetWindow(QWidget):
         self._follow_direction = "right"
         self._follow_facing_left = False
         self._bubbles_visible = True
+        self.input_guide: PetNoticeBubble | None = None
         self._lan_firewall_notice_requested = False
         self.interaction_bubble = InteractionBubble(None)
         self.interaction_bubble.setWindowFlags(
@@ -628,6 +631,25 @@ class PetWindow(QWidget):
     def clear_codex_status(self) -> None:
         self.codex_status_bubble.clear()
 
+    def show_input_guide(self) -> None:
+        if self.input_guide is None:
+            self.input_guide = PetNoticeBubble(
+                "<b>键盘互动已暂停</b><br>"
+                "升级后，请为 PetNest Input 授权。<br>"
+                "<b style='color:#a4421b'>查看授权步骤 ›</b>"
+            )
+            self.input_guide.message_label.setWordWrap(False)
+            self.input_guide.activated.connect(self.input_guide_activated)
+            self.input_guide.activated.connect(self.clear_input_guide)
+            self.input_guide.dismissed.connect(self.clear_input_guide)
+        self.input_guide.show_notice(self._global_window_rect())
+
+    def clear_input_guide(self) -> None:
+        if self.input_guide is not None:
+            self.input_guide.clear()
+            self.input_guide.deleteLater()
+            self.input_guide = None
+
     def show_lan_firewall_notice(self) -> None:
         self._lan_firewall_notice_requested = True
         if self._bubbles_visible:
@@ -640,6 +662,11 @@ class PetWindow(QWidget):
     def set_bubbles_visible(self, visible: bool) -> None:
         """让独立气泡随宠物开关显示，隐藏期间仍更新内容和过期状态。"""
         self._bubbles_visible = bool(visible)
+        if self.input_guide is not None:
+            if visible:
+                self.input_guide.show_notice(self._global_window_rect())
+            else:
+                self.input_guide.hide()
         self.codex_status_bubble.reposition(self._global_window_rect())
         self.codex_status_bubble.set_pet_visible(visible)
         if visible and self._interaction_bubble_timer.isActive():
@@ -937,6 +964,9 @@ class PetWindow(QWidget):
             self.interaction_bubble.move(self.mapToGlobal(QPoint(self.width() + 8, max(0, self.height() // 3))))
         self.codex_status_bubble.reposition(self._global_window_rect())
         self.lan_firewall_notice.reposition(self._global_window_rect())
+        # Keep the link still while the pet chases the pointer.
+        if self.input_guide is not None and not self._follow_mode_enabled:
+            self.input_guide.reposition(self._global_window_rect())
         if self.interaction_toolbox.isVisible():
             self.interaction_toolbox.reposition(self._hover_tool_anchor_global_rect())
         super().moveEvent(event)  # type: ignore[arg-type]
@@ -961,6 +991,7 @@ class PetWindow(QWidget):
         self.clear_interaction_bubble()
         self.clear_codex_status()
         self.clear_lan_firewall_notice()
+        self.clear_input_guide()
         self.clear_effect()
         super().closeEvent(event)  # type: ignore[arg-type]
 

@@ -49,6 +49,7 @@ class Settings:
     animation_paused: bool = False
     mouse_interaction_enabled: bool = True
     keyboard_working_enabled: bool = False
+    macos_input_guide_pending: bool = False
     external_event_server_enabled: bool = False
     external_event_port: int = 18486
     lan_interaction_enabled: bool = True
@@ -138,6 +139,14 @@ class Settings:
         ):
             if not isinstance(values.get(name, default), bool):
                 values[name] = default
+        # Old profiles have no guide flag. A fresh Settings() explicitly saves
+        # False, so turning typing on for the first time isn't called an upgrade.
+        if "macos_input_guide_pending" not in raw:
+            values["macos_input_guide_pending"] = values.get("keyboard_working_enabled", False) or any(
+                prefs.get("keys") is True for prefs in values["pet_preferences"].values()
+            )
+        else:
+            values["macos_input_guide_pending"] = raw["macos_input_guide_pending"] is True
         codex_home_override = values.get("codex_home_override")
         if not isinstance(codex_home_override, str) or not codex_home_override.strip():
             values["codex_home_override"] = None

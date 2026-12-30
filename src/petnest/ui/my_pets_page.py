@@ -68,6 +68,8 @@ class MyPetsPage(ExchangePage):
         self._retry_input = retry_input or (lambda: None)
         self._locate_input_app = locate_input_app or (lambda: None)
         self._loading = False
+        self._needs_helper = False
+        self.input_guide = None
         self._preview_state = CatState()
         QApplication.instance().installEventFilter(self)
         self.setStyleSheet(LIBRARY_STYLE)
@@ -77,11 +79,11 @@ class MyPetsPage(ExchangePage):
         self.pet_list = QListWidget(self)
         self.pet_list.setObjectName("petLibraryList")
         self.pet_list.setFixedWidth(180)
-        root.addWidget(self.pet_list)
-        self.detail_scroll = QScrollArea(self)
         self.pet_list.setItemDelegate(PetListDelegate(self.pet_list))
         self.pet_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.pet_list.setMouseTracking(True)
+        root.addWidget(self.pet_list)
+        self.detail_scroll = QScrollArea(self)
         self.detail_scroll.setObjectName("petDetailScroll")
         self.detail_scroll.setWidgetResizable(True)
         self.detail_scroll.setHorizontalScrollBarPolicy(
@@ -170,7 +172,9 @@ class MyPetsPage(ExchangePage):
         typing.addWidget(self.input_explanation)
         permission_row = QHBoxLayout()
         permission_row.setSpacing(6)
-        self.permission_button = QPushButton("去系统设置授权", self)
+        self.permission_button = QPushButton("打开「输入监控」", self)
+        self.permission_button.setObjectName("inputPermission")
+        self.permission_button.setAutoDefault(False)
         self.retry_button = QPushButton("我已授权，重新检查", self)
         self.permission_button.clicked.connect(self._permission)
         self.retry_button.clicked.connect(self._retry)
@@ -178,8 +182,8 @@ class MyPetsPage(ExchangePage):
         permission_row.addWidget(self.retry_button)
         permission_row.addStretch()
         typing.addLayout(permission_row)
-        self.locate_button = QPushButton("列表里找不到 PetNest？", self)
-        self.locate_button.setToolTip("在 Finder 中选中当前应用，可拖入输入监控列表。")
+        self.locate_button = QPushButton("在 Finder 中定位授权对象", self)
+        self.locate_button.setToolTip("把选中的应用拖进系统设置的「输入监控」列表。")
         self.locate_button.clicked.connect(self._locate_input_app)
         typing.addWidget(self.locate_button, 0, Qt.AlignmentFlag.AlignLeft)
         self.privacy = self._hint("只响应按键动作，不记录或上传输入内容")
@@ -271,6 +275,7 @@ class MyPetsPage(ExchangePage):
         self._selected()
 
     def _selected(self, *_):
+        self._hide_input_guide()
         p = self.selected_package()
         if p is None:
             self.set_footer(
@@ -375,17 +380,41 @@ class MyPetsPage(ExchangePage):
         self._appearance_dialog = None
         dialog.deleteLater()
 
+    def focus_input_card(self, identifier):
+        for row, package in enumerate(self._packages):
+            if package.identifier == identifier:
+                self.pet_list.setCurrentRow(row)
+                self._sync_status()
+                QTimer.singleShot(0, self, self._focus_permission)
+                return
+
+    def _focus_permission(self):
+        if self.permission_button.isVisible():
+            self.permission_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.detail_scroll.ensureWidgetVisible(self.input_card)
+
     def _sync_status(self):
         p = self.selected_package()
         active = p is not None and p.identifier == self._current_id
         enabled = self.keys.isChecked() and active
         raw = self._input_status() if enabled else ""
         connected = enabled and raw == "监听正常"
-        needs_permission = (
-            enabled
-            and sys.platform == "darwin"
-            and ("权限" in raw or "允许" in raw or "授权" in raw)
-        )
+        helper = pending = helper_error = needs_permission = False
+        if enabled and sys.platform == "darwin":
+            from petnest.platforms import macos_input
+
+            helper = raw == macos_input.DENIED
+            pending = raw == macos_input.PENDING
+            helper_error = raw in (macos_input.FAILED, macos_input.LOCATION, macos_input.INVALID)
+            needs_permission = helper or any(word in raw for word in ("权限", "允许", "授权"))
+        if not (helper or pending):
+            self._hide_input_guide()
+        if self._needs_helper != helper:
+            self._needs_helper = helper
+            self.input_card.setProperty("needsInput", helper)
+            self.input_card.style().unpolish(self.input_card)
+            self.input_card.style().polish(self.input_card)
+            self.input_card.update()
         self.input_explanation.setToolTip(raw)
         if not active:
             title, explanation = (
@@ -399,10 +428,22 @@ class MyPetsPage(ExchangePage):
             )
         elif connected:
             title, explanation = "● 已连接", "在其他应用中打字，它也会同步回应。"
+        elif helper:
+            title, explanation = (
+                "还需允许 PetNest Input",
+                (
+                    "请在「输入监控」里打开它的开关。旧版 PetNest 的授权不会自动转移。\n"
+                    "列表为空？从引导小窗拖入组件即可，不用点「＋」。"
+                ),
+            )
+        elif pending:
+            title, explanation = "正在连接键盘组件", "首次开启可能需要几秒钟。"
+        elif helper_error:
+            title, explanation = "键盘组件暂不可用", raw
         elif needs_permission:
             title, explanation = (
                 "还差一步：允许键盘互动",
-                "在系统「输入监控」中开启 PetNest。已开启却无效？移除旧项，再重新添加当前应用。",
+                "请在「输入监控」中允许当前程序。源码运行时可能显示 Python 或终端。",
             )
         else:
             title, explanation = (
@@ -415,10 +456,24 @@ class MyPetsPage(ExchangePage):
         )
         self.input_explanation.setText(explanation)
         self.permission_button.setVisible(needs_permission)
-        self.retry_button.setVisible(enabled and not connected)
-        self.locate_button.setVisible(needs_permission)
+        self.retry_button.setVisible(enabled and not (connected or helper or pending))
+        self.locate_button.setVisible(needs_permission and not helper)
+
+    def _hide_input_guide(self):
+        if self.input_guide is not None:
+            self.input_guide.hide()
 
     def _permission(self):
+        self._sync_status()
+        if self.permission_button.isHidden():
+            return
+        if self._needs_helper:
+            from petnest.ui.input_permission_guide import InputPermissionGuide
+
+            if self.input_guide is None:
+                self.input_guide = InputPermissionGuide(self)
+            if not self.input_guide.present():
+                return
         self._request_permission()
         self._sync_status()
 
@@ -494,11 +549,13 @@ class MyPetsPage(ExchangePage):
         self._sync_status()
 
     def deactivate(self):
+        self._hide_input_guide()
         self.preview_timer.stop()
         self.permission_timer.stop()
         self._preview_state.reset()
 
     def hideEvent(self, event):
+        self._hide_input_guide()
         self.preview_timer.stop()
         self.permission_timer.stop()
         self._preview_state.reset()
