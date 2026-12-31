@@ -45,6 +45,7 @@ from petnest.core.state_machine import PetStateMachine, StateTransition
 from petnest.models.event import PetEvent
 from petnest.models.pet_package import Canvas, PetPackage
 from petnest.ui.codex_status_bubble import CodexStatusBubble
+from petnest.ui.dock_snap import DockSnap
 from petnest.ui.drag_cursor_overlay import DragCursorOverlay
 from petnest.ui.interaction_item_toolbox import INTERACTION_ITEM_MIME, InteractionItemToolbox
 from petnest.ui.lan_firewall_notice import LanFirewallNoticeBubble
@@ -115,6 +116,7 @@ class PetWindow(QWidget):
     drag_threshold = 6
     minimum_visible_pixels = 48
     context_menu_requested = Signal(QPoint)
+    dock_requested = Signal()
     countdown_clicked = Signal()
     codex_status_activated = Signal()
     input_guide_activated = Signal()
@@ -162,6 +164,8 @@ class PetWindow(QWidget):
         self._cat_image = None
         self._cat_surface = None
         self._cat_previous_cursor = None
+        self._dock_renderer: Callable[[QImage, float | None], None] | None = None
+        self._dock_snap: DockSnap | None = None
         self.package = package
         self._scale = package.display.default_scale
         self.player = player or AnimationPlayer()
@@ -518,6 +522,8 @@ class PetWindow(QWidget):
         QTimer.singleShot(0, lambda saved=QPoint(position): self._restore_after_window_flag_change(saved))
 
     def _restore_after_window_flag_change(self, position: QPoint) -> None:
+        if self._dock_renderer is not None:
+            return
         if not self.isVisible():
             self.show()
         self.move(self.clamp_position(position))
@@ -527,6 +533,7 @@ class PetWindow(QWidget):
         """关闭后忽略宠物鼠标事件，保留窗口显示和动画。"""
         self._mouse_interaction_enabled = enabled
         if not enabled:
+            self._cancel_pet_drag()
             self._cancel_hold_play(restore=True)
             self._clear_interaction_item_ui()
 
@@ -743,6 +750,7 @@ class PetWindow(QWidget):
 
     def load_package(self, package: PetPackage) -> None:
         """切换宠物包，并释放旧动画缓存以避免积累图像内存。"""
+        self._cancel_pet_drag()
         self._cancel_hold_play(restore=False)
         self._clear_interaction_item_ui()
         self.animation_timer.stop()
@@ -874,19 +882,27 @@ class PetWindow(QWidget):
         finally:
             self._set_drop_highlight(False)
 
+    def _cancel_pet_drag(self) -> None:
+        if self._dock_snap is not None:
+            self._dock_snap.cancel()
+        self._press_global = None
+        self._window_origin = None
+        self._dragging = False
+        self._last_drag_global = None
+        self._drag_direction = None
+        self._drag_action_override = False
+        self._drag_context_action = None
+
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._is_countdown_at(event.position().toPoint()):
             self._countdown_pressed = True
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton and self._is_interactive(event):
+            self._cancel_pet_drag()
             self._press_global = event.globalPosition().toPoint()
             self._window_origin = self.pos()
-            self._dragging = False
             self._last_drag_global = self._press_global
-            self._drag_direction = None
-            self._drag_action_override = False
-            self._drag_context_action = None
             event.accept()
             return
         event.ignore()
@@ -930,6 +946,10 @@ class PetWindow(QWidget):
                 # can briefly composite the previous surface behind it.
                 self.repaint()
             self.move(self.clamp_position(self._window_origin + delta))
+            if sys.platform == "darwin" and self.package.renderer == CAT_RENDERER:
+                if self._dock_snap is None:
+                    self._dock_snap = DockSnap(self, self._update_surface)
+                self._dock_snap.track(current_global)
         event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -949,18 +969,19 @@ class PetWindow(QWidget):
             event.ignore()
             return
         was_dragging = self._dragging
-        self._press_global = None
-        self._window_origin = None
-        self._dragging = False
-        self._last_drag_global = None
-        self._drag_direction = None
-        self._drag_action_override = False
-        self._drag_context_action = None
+        origin = self._window_origin
+        dock = was_dragging and self._dock_snap is not None and self._dock_snap.release(
+            event.globalPosition().toPoint()
+        )
+        self._cancel_pet_drag()
         if was_dragging:
             self._handle_event("mouse.drag_end")
             if self._playing_action != self.state_machine.current_action:
                 self._play_current_action()
-            if self._position_saved is not None:
+            if dock and origin is not None:
+                self.move(origin)
+                self.dock_requested.emit()
+            elif self._position_saved is not None:
                 self._position_saved(self.pos())
         elif self._is_interactive(event):
             self._handle_event("mouse.click")
@@ -993,6 +1014,7 @@ class PetWindow(QWidget):
         self.set_bubbles_visible(True)
 
     def hideEvent(self, event: object) -> None:  # noqa: N802 - Qt 覆盖名。
+        self._cancel_pet_drag()
         self.set_bubbles_visible(False)
         self._cancel_hold_play(restore=False)
         self._clear_interaction_item_ui()
@@ -1015,6 +1037,8 @@ class PetWindow(QWidget):
         return QRect(self.mapToGlobal(QPoint(0, 0)), self.size())
 
     def _update_surface(self) -> None:
+        if self._dock_renderer is not None:
+            return  # Rebuild the desktop mask once, when returning from the Dock.
         # Qt clips paintEvent to the window mask already in effect. Prepare
         # the mask and pixels together before scheduling the paint, otherwise
         # moving paws and tails get clipped to the previous silhouette.
@@ -1069,6 +1093,9 @@ class PetWindow(QWidget):
             # 1/255 alpha 肉眼不可见，但能让整个动作画布保持为有效拖放目标。
             painter.fillRect(interaction_canvas, QColor(0, 0, 0, 1))
         pet_rect = QRect(interaction_canvas)
+        if self._dock_snap is not None and self._dock_snap.scale < 1.0:
+            pet_rect.setSize(pet_rect.size() * self._dock_snap.scale)
+            pet_rect.moveCenter(interaction_canvas.center())
         if self._hold_play_controller is not None:
             correction = self._hold_play_controller.correction_for_frame(
                 self.player.current_frame_index + 1
@@ -1403,25 +1430,46 @@ class PetWindow(QWidget):
                 if down:
                     self.skip_cat_shift()
 
+    def set_dock_renderer(self, renderer: Callable[[QImage, float | None], None] | None) -> None:
+        """Keep one player and input state when changing the display surface."""
+        self._dock_renderer = renderer
+        if renderer is None:
+            self._update_surface()
+        elif self._cat_image is not None:
+            renderer(self._cat_image, self.cat_shift.elapsed(monotonic()) if self.cat_shift else None)
+
     def _set_current_frame(self) -> None:
         if self.package.renderer == CAT_RENDERER:
             now = monotonic()
             position = QCursor.pos()
-            local = self.mapFromGlobal(position)
-            logical = QPointF((local.x() - self._pet_left()) / self.scale, local.y() / self.scale)
+            screen = (QGuiApplication.screenAt(position) or self.screen()) if self._dock_renderer else None
+            if screen is not None:
+                # Map the pointer across its screen, not the hidden window's old hit area.
+                bounds = screen.geometry()
+                logical = QPointF(
+                    184 + ((position.x() - bounds.x()) / bounds.width() - 0.5) * 760,
+                    124 + ((position.y() - bounds.y()) / bounds.height() - 0.5) * 440,
+                )
+            else:
+                local = self.mapFromGlobal(position)
+                logical = QPointF((local.x() - self._pet_left()) / self.scale, local.y() / self.scale)
             moved = self._cat_previous_cursor is not None and position != self._cat_previous_cursor
             if moved:
                 self.cat_state.last_activity = now
             self._cat_previous_cursor = position
             preferences = dict(self.cat_preferences)
-            preferences["petting"] = (preferences["petting"] and self._mouse_interaction_enabled
-                                      and not self._input_is_transparent)
-            if self.cat_shift is not None and self.cat_shift.elapsed(now) >= SHIFT_SECONDS:
+            preferences["petting"] = (
+                self._dock_renderer is None and preferences["petting"]
+                and self._mouse_interaction_enabled and not self._input_is_transparent
+            )
+            shift_time = self.cat_shift.elapsed(now) if self.cat_shift else None
+            if shift_time is not None and shift_time >= SHIFT_SECONDS:
                 self.cat_shift = None
+                shift_time = None
                 self._schedule_shift()
             if self.cat_shift is not None:
                 self._cat_image = render_shift(
-                    self.cat_shift.elapsed(now), self.cat_shift.source, preferences,
+                    shift_time, self.cat_shift.source, preferences,
                     greeting=self.cat_shift.greeting,
                 )
                 self.cat_state.last_activity = now
@@ -1433,7 +1481,10 @@ class PetWindow(QWidget):
             size = self._scaled_canvas_size()
             if self.size() != size:
                 self.setFixedSize(size)
-            self._update_surface()
+            if self._dock_renderer is not None:
+                self._dock_renderer(self._cat_image, shift_time)
+            else:
+                self._update_surface()
             return
         frame = self.player.current_frame
         if frame is None:

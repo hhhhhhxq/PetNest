@@ -20,7 +20,7 @@ from urllib.parse import quote
 import uuid
 
 from PySide6.QtCore import QObject, QPoint, QRect, QTimer, QUrl, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QGuiApplication, QPalette
+from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QGuiApplication, QImage, QPalette
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QMenuBar, QMessageBox, QWidget
 
 from petnest.core.animation_action_synchronizer import AnimationActionSyncError, AnimationActionSynchronizer
@@ -118,6 +118,7 @@ from petnest.platforms import (
 )
 from petnest.platforms.cursor import CursorController, create_cursor_controller
 from petnest.platforms.keyboard import KeyboardActivityMonitor, create_keyboard_activity_monitor
+from petnest.platforms.macos_dock import MacDockTile
 from petnest.ui.pet_window import PetWindow
 from petnest.core.keyboard_cat import CAT_RENDERER
 from petnest.core.cat_shifts import Roster
@@ -576,6 +577,12 @@ class PetNest:
         self.partner_menu = self.pet_context_menu.addMenu("⇄  换个搭档")
         self.partner_menu.setObjectName("petContextMenu")
         self.partner_menu.aboutToShow.connect(self._populate_partners)
+        self._dock_tile: MacDockTile | None = None
+        self.dock_action = None
+        if sys.platform == "darwin":
+            self.dock_action = self.pet_context_menu.addAction("↓  收进程序坞")
+            self.dock_action.triggered.connect(self._move_to_dock)
+            self.window.dock_requested.connect(self._move_to_dock)
         self.partner_separator = self.pet_context_menu.addSeparator()
         self.window.shift_timer.timeout.connect(self._automatic_shift)
         self._sync_partner_visibility()
@@ -795,6 +802,9 @@ class PetNest:
 
     def reveal(self) -> None:
         """供第二次启动请求在主显示器中央找回宠物。"""
+        if self._dock_tile is not None:
+            self._restore_from_dock()
+            return
         screen = (
             QGuiApplication.primaryScreen()
             or QGuiApplication.screenAt(QCursor.pos())
@@ -836,6 +846,8 @@ class PetNest:
             LOGGER.exception("切换宠物包失败：%s", identifier)
             return False
         self.package = candidate
+        if candidate.renderer != CAT_RENDERER:
+            self._restore_from_dock()
         if self._settings_center_dialog is not None:
             self._settings_center_dialog.set_codex_action_availability(
                 self._codex_action_availability()
@@ -913,6 +925,8 @@ class PetNest:
             LOGGER.exception("重新加载宠物包失败：%s", previous.identifier)
             return False
         self.package = reloaded
+        if reloaded.renderer != CAT_RENDERER:
+            self._restore_from_dock()
         self.packages = [reloaded if item.identifier == reloaded.identifier else item for item in self.packages]
         if self._settings_center_dialog is not None:
             self._settings_center_dialog.set_codex_action_availability(
@@ -1126,6 +1140,8 @@ class PetNest:
         visible = self.package.renderer == CAT_RENDERER
         self.partner_menu.menuAction().setVisible(visible)
         self.partner_separator.setVisible(visible)
+        if self.dock_action is not None:
+            self.dock_action.setVisible(visible)
 
     def _populate_partners(self) -> None:
         if self.window.cat_shift:
@@ -1163,7 +1179,7 @@ class PetNest:
             return
         if (
             self.window.player.is_paused
-            or not self.window.isVisible()
+            or (not self.window.isVisible() and self._dock_tile is None)
             or QApplication.activePopupWidget()
             or QApplication.activeModalWidget()
             or self.window.cat_state.keys
@@ -1188,8 +1204,60 @@ class PetNest:
         """让托盘暂停与设置持久化路径保持一致。"""
         self.apply_settings(replace(self.settings, animation_paused=paused))
 
+    def _move_to_dock(self) -> None:
+        if (
+            self._shutdown or self._dock_tile is not None or self.dock_action is None
+            or self.package.renderer != CAT_RENDERER
+        ):
+            return
+        try:
+            self._dock_tile = MacDockTile(self._restore_from_dock)
+            self.window.set_dock_renderer(self._display_dock_frame)
+        except Exception:
+            LOGGER.exception("无法启用程序坞宠物")
+            self._leave_dock()
+            QMessageBox.warning(self.window, "无法收进程序坞", "暂时无法更新程序坞图标，宠物会留在桌面。")
+            return
+        if self._dock_tile is not None:
+            self._set_pet_visibility(False)
+
+    def _display_dock_frame(self, image: QImage, shift_time: float | None) -> None:
+        if self._dock_tile is None:
+            return
+        try:
+            self._dock_tile.display(image, shift_time)
+        except Exception:
+            LOGGER.exception("程序坞绘制失败，恢复桌宠")
+            self._restore_from_dock()
+
+    def _leave_dock(self) -> None:
+        tile, self._dock_tile = self._dock_tile, None
+        if tile is None:
+            return
+        self.window.set_dock_renderer(None)
+        try:
+            tile.close()
+        except Exception:
+            LOGGER.exception("还原程序坞图标失败")
+
+    def _restore_from_dock(self) -> None:
+        if self._shutdown or self._dock_tile is None:
+            return
+        self._set_pet_visibility(True)
+        self.window.raise_()
+
     def _set_pet_visibility(self, visible: bool) -> None:
         """同步桌宠及其独立辅助窗口的显示状态。"""
+        if visible and self._dock_tile is not None:
+            self._leave_dock()
+            # The display holding the desktop pet may have been unplugged.
+            screens = QGuiApplication.screens()
+            if screens and not any(
+                screen.availableGeometry().intersects(self.window.geometry())
+                for screen in screens
+            ):
+                screen = QGuiApplication.screenAt(QCursor.pos()) or screens[0]
+                self.window.move(screen.availableGeometry().center() - self.window.rect().center())
         reminder_takeover = self._work_finish_visibility_lease.is_active
         self._work_finish_visibility_lease.user_took_control()
         self._apply_pet_visibility(visible, sync_countdown=not reminder_takeover)
@@ -2231,6 +2299,7 @@ class PetNest:
         if self._shutdown:
             return
         self._shutdown = True
+        self._leave_dock()
         self.window.shift_timer.stop()
         LOGGER.info("PetNest 开始正常退出：pid=%s", os.getpid())
         # 首先撤掉用户可见的界面。外部服务的停止可能需要等待 socket
@@ -3541,7 +3610,7 @@ class PetNest:
 
     def update_mouse_follow(self, cursor: QPoint, *, now_ms: int) -> None:
         """供定时器和测试输入一帧全局光标位置。"""
-        if not self.settings.mouse_follow_enabled:
+        if not self.settings.mouse_follow_enabled or self._dock_tile is not None:
             return
         moving = self.mouse_follow_controller.sample(cursor, now_ms=now_ms)
         screen = QGuiApplication.screenAt(cursor) or self.window.screen() or QGuiApplication.primaryScreen()
